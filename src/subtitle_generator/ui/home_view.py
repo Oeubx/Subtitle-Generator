@@ -106,19 +106,20 @@ class HomeView(QWidget):
             empty_card = QFrame()
             empty_card.setProperty("card", True)
             ec_lay = QVBoxLayout(empty_card)
-            ec_lay.setContentsMargins(24, 32, 24, 32)
-            ec_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ec_lay.setContentsMargins(28, 32, 28, 32)
+            ec_lay.setSpacing(8)
 
             msg = QLabel("No subtitle files yet.")
             msg.setProperty("role", "subtitle")
-            msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            msg.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             sub = QLabel(
                 "Click 'ADD' to generate subtitles from an .mkv or .mp4 file, "
                 "or open an existing .srt / .ass file in 'EDIT'."
             )
             sub.setProperty("role", "muted")
-            sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sub.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             sub.setWordWrap(True)
+            sub.setMinimumHeight(36)
 
             ec_lay.addWidget(msg)
             ec_lay.addWidget(sub)

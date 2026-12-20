@@ -150,7 +150,7 @@ class EditView(QWidget):
         self.mode_combo.addItem("Video Editing (.ass)", "editor")
         self.mode_combo.currentIndexChanged.connect(self._on_mode_switched)
 
-        self.check_fix_btn = QPushButton("Check & Fix Issues")
+        self.check_fix_btn = QPushButton("Check && Fix Issues")
         self.check_fix_btn.setProperty("compact", True)
         self.check_fix_btn.clicked.connect(self.run_auto_fix)
 
@@ -223,7 +223,12 @@ class EditView(QWidget):
         QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save_current)
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, activated=self.redo)
+        QShortcut(QKeySequence("Alt+Up"), self, activated=lambda: self.select_cue(self._selected_pos - 1))
+        QShortcut(QKeySequence("Alt+Down"), self, activated=lambda: self.select_cue(self._selected_pos + 1))
+        QShortcut(QKeySequence("Alt+Left"), self, activated=lambda: self._nudge_selected("start", -100))
+        QShortcut(QKeySequence("Alt+Right"), self, activated=lambda: self._nudge_selected("start", 100))
 
+        self.set_preview_aspect_ratio("16:9")
         self._render_bond_paper()
         self._update_style_preview()
 
@@ -331,7 +336,7 @@ class EditView(QWidget):
         lay.addLayout(row1)
 
         row2 = QHBoxLayout()
-        autofix_btn = QPushButton("Check & Fix All")
+        autofix_btn = QPushButton("Check && Fix All")
         autofix_btn.clicked.connect(self.run_auto_fix)
         translate_btn = QPushButton("Translate Offline")
         translate_btn.clicked.connect(self._open_translate_dialog)
@@ -441,7 +446,7 @@ class EditView(QWidget):
         typo_row.addStretch(1)
         lay.addLayout(typo_row)
 
-        # Colors, Outline, Shadow
+        # Colors Row + Outline/Shadow Row (split cleanly to prevent horizontal overflow)
         color_row = QHBoxLayout()
         self.text_color_btn = QPushButton("Text Color")
         self.text_color_btn.setProperty("compact", True)
@@ -449,6 +454,11 @@ class EditView(QWidget):
         self.outline_color_btn = QPushButton("Outline Color")
         self.outline_color_btn.setProperty("compact", True)
         self.outline_color_btn.clicked.connect(lambda: self._pick_color("outline"))
+        color_row.addWidget(self.text_color_btn, 1)
+        color_row.addWidget(self.outline_color_btn, 1)
+        lay.addLayout(color_row)
+
+        stroke_row = QHBoxLayout()
         self.outline_spin = QDoubleSpinBox()
         self.outline_spin.setRange(0.0, 10.0)
         self.outline_spin.setSingleStep(0.5)
@@ -459,11 +469,9 @@ class EditView(QWidget):
         self.shadow_spin.setSingleStep(0.5)
         self.shadow_spin.setPrefix("Shadow: ")
         self.shadow_spin.valueChanged.connect(self._on_style_control_changed)
-        color_row.addWidget(self.text_color_btn)
-        color_row.addWidget(self.outline_color_btn)
-        color_row.addWidget(self.outline_spin)
-        color_row.addWidget(self.shadow_spin)
-        lay.addLayout(color_row)
+        stroke_row.addWidget(self.outline_spin, 1)
+        stroke_row.addWidget(self.shadow_spin, 1)
+        lay.addLayout(stroke_row)
 
         # 9-Point Alignment Grid + Margins
         align_hdr = QHBoxLayout()
@@ -499,9 +507,11 @@ class EditView(QWidget):
         prev_hdr.addWidget(QLabel("Live Style Preview:"))
         self.ratio_16_9_btn = QPushButton("16:9")
         self.ratio_16_9_btn.setProperty("compact", True)
+        self.ratio_16_9_btn.setCheckable(True)
         self.ratio_16_9_btn.clicked.connect(lambda: self.set_preview_aspect_ratio("16:9"))
         self.ratio_9_16_btn = QPushButton("9:16")
         self.ratio_9_16_btn.setProperty("compact", True)
+        self.ratio_9_16_btn.setCheckable(True)
         self.ratio_9_16_btn.clicked.connect(lambda: self.set_preview_aspect_ratio("9:16"))
         prev_hdr.addStretch(1)
         prev_hdr.addWidget(self.ratio_16_9_btn)
@@ -1051,10 +1061,12 @@ class EditView(QWidget):
 
     def set_preview_aspect_ratio(self, ratio: str) -> None:
         self._aspect_ratio = "9:16" if ratio == "9:16" else "16:9"
+        self.ratio_16_9_btn.setChecked(self._aspect_ratio == "16:9")
+        self.ratio_9_16_btn.setChecked(self._aspect_ratio == "9:16")
         if self._aspect_ratio == "9:16":
             self.preview_frame.setFixedSize(160, 240)
         else:
-            self.preview_frame.setFixedSize(320, 175)
+            self.preview_frame.setFixedSize(300, 168)
         self._update_style_preview()
 
     def _update_style_preview(self) -> None:
@@ -1088,7 +1100,9 @@ class EditView(QWidget):
             h_map.get(st.alignment, Qt.AlignmentFlag.AlignHCenter)
             | v_map.get(st.alignment, Qt.AlignmentFlag.AlignBottom)
         )
-        self.preview_text_lbl.setStyleSheet(f"color: {st.primary_color}; background: transparent;")
+        self.preview_text_lbl.setStyleSheet(
+            f"color: {st.primary_color}; background: transparent; border: none;"
+        )
 
     # ------------------------------------------------------------------
     # Optional Mini Video Preview & VLC Launch

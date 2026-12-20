@@ -28,14 +28,18 @@ class AboutView(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         inner = QWidget()
-        layout = QVBoxLayout(inner)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        outer_center = QHBoxLayout(inner)
+        outer_center.setContentsMargins(0, 0, 0, 0)
+
+        column = QWidget()
+        column.setMaximumWidth(720)
+        layout = QVBoxLayout(column)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setSpacing(16)
 
         # App Info Card
         app_card = QFrame()
         app_card.setProperty("card", True)
-        app_card.setMaximumWidth(680)
         a_lay = QVBoxLayout(app_card)
         a_lay.setContentsMargins(24, 20, 24, 20)
         a_lay.setSpacing(10)
@@ -69,7 +73,6 @@ class AboutView(QWidget):
         # Creator & Socials Placeholder Card
         creator_card = QFrame()
         creator_card.setProperty("card", True)
-        creator_card.setMaximumWidth(680)
         c_lay = QVBoxLayout(creator_card)
         c_lay.setContentsMargins(24, 20, 24, 20)
         c_lay.setSpacing(10)
@@ -97,7 +100,6 @@ class AboutView(QWidget):
         # Offline Tech Credits Card
         tech_card = QFrame()
         tech_card.setProperty("card", True)
-        tech_card.setMaximumWidth(680)
         t_lay = QVBoxLayout(tech_card)
         t_lay.setContentsMargins(24, 18, 24, 18)
         t_lay.setSpacing(6)
@@ -113,5 +115,8 @@ class AboutView(QWidget):
         layout.addWidget(tech_card)
 
         layout.addStretch(1)
+        outer_center.addStretch(1)
+        outer_center.addWidget(column, 1)
+        outer_center.addStretch(1)
         scroll.setWidget(inner)
         outer.addWidget(scroll)
