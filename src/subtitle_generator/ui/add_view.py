@@ -265,23 +265,7 @@ class AddView(QWidget):
         eo_lay.addWidget(self.also_srt_cb)
         s3_lay.addWidget(self.editor_options_box)
 
-        # Action & Progress Row
-        act_row = QHBoxLayout()
-        self.create_btn = QPushButton("Create Subtitles")
-        self.create_btn.setProperty("accent", "primary")
-        self.create_btn.setMinimumHeight(38)
-        self.create_btn.clicked.connect(self._start_generation)
-
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setProperty("accent", "danger")
-        self.cancel_btn.setVisible(False)
-        self.cancel_btn.clicked.connect(self._cancel_generation)
-
-        act_row.addWidget(self.create_btn)
-        act_row.addWidget(self.cancel_btn)
-        act_row.addStretch(1)
-        s3_lay.addLayout(act_row)
-
+        # Progress & Live ETA Area (placed above Create / Cancel buttons)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setVisible(False)
@@ -293,6 +277,24 @@ class AddView(QWidget):
         s3_lay.addWidget(self.progress_bar)
         s3_lay.addWidget(self.status_lbl)
         s3_lay.addWidget(self.eta_lbl)
+
+        # Action Row anchored cleanly at the bottom of Step 3
+        act_row = QHBoxLayout()
+        self.create_btn = QPushButton("Create Subtitles")
+        self.create_btn.setProperty("accent", "primary")
+        self.create_btn.setMinimumHeight(38)
+        self.create_btn.clicked.connect(self._start_generation)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setProperty("accent", "danger")
+        self.cancel_btn.setMinimumHeight(38)
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_generation)
+
+        act_row.addWidget(self.create_btn)
+        act_row.addWidget(self.cancel_btn)
+        act_row.addStretch(1)
+        s3_lay.addLayout(act_row)
         root.addWidget(step3)
 
         # --- Completion Card (Shown after generation succeeds) ---
