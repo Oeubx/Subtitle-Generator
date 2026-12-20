@@ -1,0 +1,294 @@
+"""Main desktop window: Top navigation shell (HOME/BACK TO HOME | ADD | EDIT | ABOUT | Theme)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.settings import SettingsStore
+from subtitle_generator.services.translator import OfflineTranslationService
+from subtitle_generator.services.vlc_helper import launch_in_vlc
+from subtitle_generator.ui.about_view import AboutView
+from subtitle_generator.ui.add_view import AddView
+from subtitle_generator.ui.dialogs import (
+    FolderSetupDialog,
+    OfflinePackManagerDialog,
+    ShortcutsDialog,
+)
+from subtitle_generator.ui.edit_view import EditView
+from subtitle_generator.ui.home_view import HomeView
+from subtitle_generator.ui.theme import get_theme_qss
+from subtitle_generator.ui.view_all_view import ViewAllView
+
+
+class MainWindow(QMainWindow):
+    """Top-level monochrome Light/Dark PySide6 desktop window for Subtitle Generator."""
+
+    def __init__(
+        self,
+        *,
+        settings_store: SettingsStore | None = None,
+        font_manager: FontManager | None = None,
+        translator: OfflineTranslationService | None = None,
+        prompt_first_run: bool = True,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("Subtitle Generator")
+        self.resize(1120, 740)
+        self.setMinimumSize(860, 580)
+        self.setAcceptDrops(True)
+
+        self.settings_store = settings_store or SettingsStore()
+        self.settings = self.settings_store.load()
+        self.font_manager = font_manager or FontManager()
+        self.font_manager.load_all_local_fonts()
+        self.translator = translator or OfflineTranslationService()
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # --- Top Navigation Bar ---
+        nav_bar = QFrame()
+        nav_bar.setObjectName("topNavBar")
+        nav_lay = QHBoxLayout(nav_bar)
+        nav_lay.setContentsMargins(18, 10, 18, 10)
+        nav_lay.setSpacing(8)
+
+        self.home_nav_btn = QPushButton("HOME")
+        self.add_nav_btn = QPushButton("ADD")
+        self.edit_nav_btn = QPushButton("EDIT")
+        self.about_nav_btn = QPushButton("ABOUT")
+        for btn in (self.home_nav_btn, self.add_nav_btn, self.edit_nav_btn, self.about_nav_btn):
+            btn.setProperty("navBtn", True)
+            btn.setProperty("navActive", False)
+            nav_lay.addWidget(btn)
+
+        self.home_nav_btn.clicked.connect(self.show_home)
+        self.add_nav_btn.clicked.connect(self.show_add)
+        self.edit_nav_btn.clicked.connect(self.show_edit)
+        self.about_nav_btn.clicked.connect(self.show_about)
+
+        nav_lay.addStretch(1)
+
+        self.folders_btn = QPushButton("Folders")
+        self.folders_btn.setProperty("compact", True)
+        self.folders_btn.clicked.connect(self.open_folder_setup)
+
+        self.shortcuts_btn = QPushButton("?")
+        self.shortcuts_btn.setProperty("compact", True)
+        self.shortcuts_btn.setToolTip("Keyboard Shortcuts")
+        self.shortcuts_btn.setFixedWidth(32)
+        self.shortcuts_btn.clicked.connect(self.open_shortcuts)
+
+        self.theme_toggle_btn = QPushButton()
+        self.theme_toggle_btn.setProperty("compact", True)
+        self.theme_toggle_btn.clicked.connect(self.toggle_theme)
+
+        nav_lay.addWidget(self.folders_btn)
+        nav_lay.addWidget(self.shortcuts_btn)
+        nav_lay.addWidget(self.theme_toggle_btn)
+        root.addWidget(nav_bar)
+
+        # --- Stacked Views ---
+        self.stack = QStackedWidget()
+        self.home_view = HomeView()
+        self.view_all_view = ViewAllView()
+        self.add_view = AddView(self.font_manager, self.translator)
+        self.edit_view = EditView(self.font_manager, self.translator)
+        self.about_view = AboutView()
+
+        self.stack.addWidget(self.home_view)      # 0
+        self.stack.addWidget(self.view_all_view)  # 1
+        self.stack.addWidget(self.add_view)       # 2
+        self.stack.addWidget(self.edit_view)      # 3
+        self.stack.addWidget(self.about_view)     # 4
+        root.addWidget(self.stack, 1)
+
+        # --- Wire Cross-View Signals ---
+        self.home_view.open_subtitle_requested.connect(self.open_subtitle_in_editor)
+        self.home_view.open_in_vlc_requested.connect(self.open_in_vlc)
+        self.home_view.view_all_requested.connect(self.show_view_all)
+        self.home_view.go_add_requested.connect(self.show_add)
+        self.home_view.configure_folders_requested.connect(self.open_folder_setup)
+
+        self.view_all_view.open_subtitle_requested.connect(self.open_subtitle_in_editor)
+        self.view_all_view.open_in_vlc_requested.connect(self.open_in_vlc)
+        self.view_all_view.remove_recent_requested.connect(self._remove_recent)
+
+        self.add_view.generation_completed.connect(self._on_generation_completed)
+        self.add_view.import_existing_requested.connect(self.open_subtitle_in_editor)
+        self.add_view.open_in_vlc_requested.connect(self.open_in_vlc)
+        self.add_view.open_pack_manager_requested.connect(self.open_pack_manager)
+
+        self.edit_view.document_saved.connect(self._on_document_saved)
+        self.edit_view.open_in_vlc_requested.connect(self.open_in_vlc)
+
+        self.apply_theme(self.settings.theme)
+        self._refresh_all_views()
+        self.show_home()
+
+        if prompt_first_run and not self.settings.is_folders_configured():
+            QTimer.singleShot(150, self.open_folder_setup)
+
+    # ------------------------------------------------------------------
+    # Theme & Navigation
+    # ------------------------------------------------------------------
+    def apply_theme(self, theme: str) -> None:
+        normalized = "dark" if theme == "dark" else "light"
+        self.settings.theme = normalized
+        self.setStyleSheet(get_theme_qss(normalized))
+        self.theme_toggle_btn.setText("☀ Light" if normalized == "dark" else "☾ Dark")
+
+    def toggle_theme(self) -> None:
+        next_theme = "dark" if self.settings.theme == "light" else "light"
+        self.apply_theme(next_theme)
+        self.settings_store.save(self.settings)
+
+    def _set_nav_state(self, active_btn: QPushButton | None, *, on_view_all: bool = False) -> None:
+        self.home_nav_btn.setText("← BACK TO HOME" if on_view_all else "HOME")
+        for btn in (self.home_nav_btn, self.add_nav_btn, self.edit_nav_btn, self.about_nav_btn):
+            btn.setProperty("navActive", btn is active_btn)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def show_home(self) -> None:
+        self.home_view.refresh(self.settings)
+        self.stack.setCurrentWidget(self.home_view)
+        self._set_nav_state(self.home_nav_btn, on_view_all=False)
+
+    def show_view_all(self) -> None:
+        self.view_all_view.refresh(self.settings)
+        self.stack.setCurrentWidget(self.view_all_view)
+        self._set_nav_state(None, on_view_all=True)
+
+    def show_add(self) -> None:
+        self.add_view.refresh(self.settings)
+        self.stack.setCurrentWidget(self.add_view)
+        self._set_nav_state(self.add_nav_btn, on_view_all=False)
+
+    def show_edit(self) -> None:
+        self.stack.setCurrentWidget(self.edit_view)
+        self._set_nav_state(self.edit_nav_btn, on_view_all=False)
+
+    def show_about(self) -> None:
+        self.stack.setCurrentWidget(self.about_view)
+        self._set_nav_state(self.about_nav_btn, on_view_all=False)
+
+    def _refresh_all_views(self) -> None:
+        self.home_view.refresh(self.settings)
+        self.view_all_view.refresh(self.settings)
+        self.add_view.refresh(self.settings)
+
+    # ------------------------------------------------------------------
+    # Actions & Dialogs
+    # ------------------------------------------------------------------
+    def open_folder_setup(self) -> None:
+        dlg = FolderSetupDialog(self.settings, self)
+        if dlg.exec():
+            dlg.apply_to(self.settings)
+            self.settings_store.save(self.settings)
+            self._refresh_all_views()
+
+    def open_shortcuts(self) -> None:
+        ShortcutsDialog(self).exec()
+
+    def open_pack_manager(self) -> None:
+        OfflinePackManagerDialog(self.translator, self).exec()
+        self.add_view.refresh(self.settings)
+
+    def open_subtitle_in_editor(self, path: str) -> None:
+        p = Path(path)
+        if not p.exists():
+            QMessageBox.warning(self, "File Not Found", f"Subtitle file not found:\n{p}")
+            return
+        paired_video = None
+        for entry in self.settings.recent_subtitles:
+            if Path(entry.path) == p and entry.video_path:
+                paired_video = entry.video_path
+                break
+        self.edit_view.load_file(p, video_path=paired_video)
+        self.settings.add_recent(
+            p,
+            mode=self.edit_view.document.mode,
+            language=self.edit_view.document.language,
+            cue_count=len(self.edit_view.document.cues),
+            video_path=paired_video,
+        )
+        self.settings_store.save(self.settings)
+        self.show_edit()
+
+    def _on_generation_completed(self, exported: list, video_path: str) -> None:
+        for doc, path in exported:
+            self.settings.add_recent(
+                path,
+                mode=doc.mode,
+                language=doc.language,
+                cue_count=len(doc.cues),
+                video_path=video_path,
+            )
+        self.settings_store.save(self.settings)
+        self.home_view.refresh(self.settings)
+        self.view_all_view.refresh(self.settings)
+
+    def _on_document_saved(self, doc, path: str) -> None:
+        self.settings.add_recent(
+            path,
+            mode=doc.mode,
+            language=doc.language,
+            cue_count=len(doc.cues),
+            video_path=doc.video_path,
+        )
+        self.settings_store.save(self.settings)
+        self.home_view.refresh(self.settings)
+        self.view_all_view.refresh(self.settings)
+
+    def _remove_recent(self, path: str) -> None:
+        if self.settings.remove_recent(path):
+            self.settings_store.save(self.settings)
+            self.home_view.refresh(self.settings)
+            self.view_all_view.refresh(self.settings)
+
+    def open_in_vlc(self, video_path: str, subtitle_path: str) -> None:
+        launched = launch_in_vlc(video_path, subtitle_path)
+        if not launched:
+            QMessageBox.information(
+                self,
+                "VLC Not Found",
+                "Could not locate VLC Media Player automatically.\n\n"
+                f"You can open your video in VLC and load:\n{subtitle_path}",
+            )
+
+    # ------------------------------------------------------------------
+    # Drag-and-Drop (.mkv, .mp4, .srt, .ass)
+    # ------------------------------------------------------------------
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        for url in event.mimeData().urls():
+            local = Path(url.toLocalFile())
+            ext = local.suffix.lower()
+            if ext in (".srt", ".ass"):
+                self.open_subtitle_in_editor(str(local))
+                return
+            if ext in (".mkv", ".mp4"):
+                self.add_view.set_video_path(str(local))
+                self.show_add()
+                return

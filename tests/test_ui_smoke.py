@@ -1,0 +1,109 @@
+"""Headless pytest-qt smoke tests for MainWindow, navigation, theme toggle, Add, Edit/Style, and About."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.settings import SettingsStore
+from subtitle_generator.core.srt_model import load_subtitle
+from subtitle_generator.ui.main_window import MainWindow
+
+
+def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path) -> None:
+    store = SettingsStore(config_path=tmp_path / "settings.json")
+    settings = store.load()
+    settings.first_run_completed = True
+    for i in range(1, 5):
+        p = tmp_path / f"movie0{i}-english.srt"
+        p.write_text("1\n00:00:01,000 --> 00:00:03,000\nHello\n", encoding="utf-8")
+        settings.add_recent(p, mode="movie", language="English", cue_count=1)
+    store.save(settings)
+
+    win = MainWindow(
+        settings_store=store,
+        font_manager=FontManager(fonts_dir=tmp_path / "fonts"),
+        prompt_first_run=False,
+    )
+    qtbot.addWidget(win)
+
+    # Light -> Dark toggle persists
+    assert win.settings.theme == "light"
+    win.toggle_theme()
+    assert win.settings.theme == "dark"
+    assert store.load().theme == "dark"
+
+    # Home shows latest 3 & MORE / VIEW ALL (4)
+    assert win.home_nav_btn.text() == "HOME"
+    assert "(4)" in win.home_view.more_btn.text()
+
+    # Clicking MORE switches top nav button to BACK TO HOME
+    win.home_view.more_btn.click()
+    assert win.stack.currentWidget() is win.view_all_view
+    assert win.home_nav_btn.text() == "← BACK TO HOME"
+
+    # Clicking BACK TO HOME returns to HOME
+    win.home_nav_btn.click()
+    assert win.stack.currentWidget() is win.home_view
+    assert win.home_nav_btn.text() == "HOME"
+
+    # ABOUT view navigation
+    win.about_nav_btn.click()
+    assert win.stack.currentWidget() is win.about_view
+
+    # ADD view Movie vs Video Editing mode toggle
+    win.add_nav_btn.click()
+    assert win.stack.currentWidget() is win.add_view
+    assert win.add_view.editor_options_box.isHidden() is True
+    win.add_view.set_mode("editor")
+    assert win.add_view.editor_options_box.isHidden() is False
+
+
+def test_edit_view_bond_paper_autofix_undo_and_ass_style(qtbot, tmp_path: Path) -> None:
+    srt_path = tmp_path / "messy-english.srt"
+    srt_path.write_text(
+        "5\n00:00:04,000 --> 00:00:06,000\nSecond cue\n\n"
+        "2\n00:00:01,000 --> 00:00:04,500\nFirst cue overlaps\n",
+        encoding="utf-8",
+    )
+
+    store = SettingsStore(config_path=tmp_path / "settings.json")
+    win = MainWindow(
+        settings_store=store,
+        font_manager=FontManager(fonts_dir=tmp_path / "fonts"),
+        prompt_first_run=False,
+    )
+    qtbot.addWidget(win)
+
+    win.open_subtitle_in_editor(str(srt_path))
+    assert win.stack.currentWidget() is win.edit_view
+    assert len(win.edit_view.document.cues) == 2
+    assert win.edit_view.issues_list.count() > 0
+
+    # Auto-fix resolves all structural issues
+    win.edit_view.run_auto_fix()
+    assert win.edit_view.issues_list.count() == 0
+    assert win.edit_view.document.cues[0].text == "First cue overlaps"
+
+    # Edit text & nudge timestamp on right Zoom-In inspector
+    win.edit_view.select_cue(0)
+    win.edit_view.cue_text_edit.setPlainText("Edited subtitle text")
+    assert win.edit_view.document.cues[0].text == "Edited subtitle text"
+
+    # Undo restores pre-edit text
+    win.edit_view.undo()
+    assert win.edit_view.document.cues[0].text == "First cue overlaps"
+
+    # Video Editing style controls + 9:16 preview toggle + save as .ass
+    win.edit_view.set_preview_aspect_ratio("9:16")
+    assert win.edit_view.preview_frame.width() < win.edit_view.preview_frame.height()
+    win.edit_view.font_size_spin.setValue(60)
+    assert win.edit_view.document.mode == "editor"
+    assert win.edit_view.document.style.font_size == 60
+
+    saved_path = win.edit_view.save_current()
+    assert saved_path is not None
+    assert saved_path.suffix == ".ass"
+    reloaded = load_subtitle(saved_path)
+    assert reloaded.mode == "editor"
+    assert reloaded.style.font_size == 60
