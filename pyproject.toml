@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subtitle-generator"
+version = "0.1.0"
+description = "100% offline PC/laptop subtitle generator, editor, consistency checker, styler, and translator for VLC and video editors."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "PySide6>=6.7.0",
+    "faster-whisper>=1.0.3",
+    "argostranslate>=1.9.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-qt>=4.4.0",
+    "pyinstaller>=6.10.0",
+]
+
+[project.scripts]
+subtitle-generator = "subtitle_generator.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+qt_api = "pyside6"
