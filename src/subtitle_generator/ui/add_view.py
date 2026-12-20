@@ -59,6 +59,7 @@ class AddView(QWidget):
         self._settings: AppSettings | None = None
         self._mode: str = "movie"
         self._custom_font_path: str = ""
+        self._cached_offline_langs: list | None = None
         self._worker: TranscriptionWorker | None = None
         self._last_exported: list[tuple[object, Path]] = []
         self._last_video_path: str = ""
@@ -336,7 +337,7 @@ class AddView(QWidget):
         self.editor_options_box.setVisible(self._mode == "editor")
         self._update_filename_preview()
 
-    def refresh(self, settings: AppSettings) -> None:
+    def refresh(self, settings: AppSettings, *, force_reload_packs: bool = False) -> None:
         self._settings = settings
         self.set_mode(settings.default_subtitle_mode)
         if settings.default_save_mode == "multiple":
@@ -344,28 +345,50 @@ class AddView(QWidget):
         else:
             self.rb_one_file.setChecked(True)
 
-        # Populate quick video picker from configured Video Source Folder
+        # Populate quick video picker from configured Video Source Folder safely
         self.folder_videos_list.clear()
         vdir = Path(settings.video_source_dir) if settings.video_source_dir else None
-        if vdir and vdir.exists():
-            videos = sorted(
-                p for p in vdir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-            )
-            if videos:
-                for vp in videos:
-                    item = QListWidgetItem(vp.name)
-                    item.setData(Qt.ItemDataRole.UserRole, str(vp))
-                    self.folder_videos_list.addItem(item)
-            else:
-                self.folder_videos_list.addItem("No .mkv or .mp4 files found in your Video Folder.")
+        if vdir:
+            try:
+                if vdir.exists() and vdir.is_dir():
+                    videos = sorted(
+                        p
+                        for p in vdir.iterdir()
+                        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+                    )
+                    if videos:
+                        for vp in videos:
+                            item = QListWidgetItem(vp.name)
+                            item.setData(Qt.ItemDataRole.UserRole, str(vp))
+                            self.folder_videos_list.addItem(item)
+                    else:
+                        self.folder_videos_list.addItem(
+                            "No .mkv or .mp4 files found in your Video Folder."
+                        )
+                else:
+                    self.folder_videos_list.addItem(
+                        "Configured Video Folder was not found. Use 'Browse Video...' or update 'Folders'."
+                    )
+            except OSError as exc:
+                self.folder_videos_list.addItem(
+                    f"Cannot read Video Folder ({exc.strerror or 'access denied'}). "
+                    "Use 'Browse Video...' or pick another folder in 'Folders'."
+                )
         else:
-            self.folder_videos_list.addItem("Configure a Video Folder (top-right 'Folders') for 1-click movie picking.")
+            self.folder_videos_list.addItem(
+                "Configure a Video Folder (top-right 'Folders') for 1-click movie picking."
+            )
 
-        # Populate installed offline Argos languages
+        # Populate installed offline Argos languages (cached so switching to ADD is instant)
+        if force_reload_packs or self._cached_offline_langs is None:
+            self._cached_offline_langs = self.translator.list_installed_languages()
+
         self.target_lang_list.clear()
-        installed = self.translator.list_installed_languages()
+        installed = self._cached_offline_langs
         if not installed:
-            placeholder = QListWidgetItem("No offline language packs installed yet — click 'Manage Offline Packs...'")
+            placeholder = QListWidgetItem(
+                "No offline language packs installed yet — click 'Manage Offline Packs...'"
+            )
             placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
             self.target_lang_list.addItem(placeholder)
         else:

@@ -168,19 +168,19 @@ class MainWindow(QMainWindow):
             btn.style().polish(btn)
 
     def show_home(self) -> None:
-        self.home_view.refresh(self.settings)
         self.stack.setCurrentWidget(self.home_view)
         self._set_nav_state(self.home_nav_btn, on_view_all=False)
+        self.home_view.refresh(self.settings)
 
     def show_view_all(self) -> None:
-        self.view_all_view.refresh(self.settings)
         self.stack.setCurrentWidget(self.view_all_view)
         self._set_nav_state(None, on_view_all=True)
+        self.view_all_view.refresh(self.settings)
 
     def show_add(self) -> None:
-        self.add_view.refresh(self.settings)
         self.stack.setCurrentWidget(self.add_view)
         self._set_nav_state(self.add_nav_btn, on_view_all=False)
+        self.add_view.refresh(self.settings)
 
     def show_edit(self) -> None:
         self.stack.setCurrentWidget(self.edit_view)
@@ -210,7 +210,7 @@ class MainWindow(QMainWindow):
 
     def open_pack_manager(self) -> None:
         OfflinePackManagerDialog(self.translator, self).exec()
-        self.add_view.refresh(self.settings)
+        self.add_view.refresh(self.settings, force_reload_packs=True)
 
     def open_subtitle_in_editor(self, path: str) -> None:
         p = Path(path)
