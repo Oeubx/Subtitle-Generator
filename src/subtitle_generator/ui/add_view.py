@@ -1,0 +1,566 @@
+"""ADD screen: Two-Card Movie vs Video Editing selector, 3-step flow, 3-tier offline languages."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.settings import AppSettings
+from subtitle_generator.core.srt_model import (
+    STYLE_PRESETS,
+    SubtitleStyle,
+    build_output_subtitle_path,
+)
+from subtitle_generator.services.transcriber import LANGUAGE_NAMES, TranscriptionOptions
+from subtitle_generator.services.translator import OfflineTranslationService
+from subtitle_generator.ui.workers import TranscriptionWorker
+
+VIDEO_EXTENSIONS = {".mkv", ".mp4"}
+
+
+class AddView(QWidget):
+    """Dual-audience ADD screen serving basic movie watchers and video editors."""
+
+    generation_completed = Signal(object, str)  # (list[tuple[SubtitleDocument, Path]], video_path)
+    import_existing_requested = Signal(str)
+    open_in_vlc_requested = Signal(str, str)
+    open_pack_manager_requested = Signal()
+
+    def __init__(
+        self,
+        font_manager: FontManager,
+        translator: OfflineTranslationService,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.font_manager = font_manager
+        self.translator = translator
+        self._settings: AppSettings | None = None
+        self._mode: str = "movie"
+        self._custom_font_path: str = ""
+        self._worker: TranscriptionWorker | None = None
+        self._last_exported: list[tuple[object, Path]] = []
+        self._last_video_path: str = ""
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        root = QVBoxLayout(inner)
+        root.setContentsMargins(28, 22, 28, 28)
+        root.setSpacing(18)
+
+        # --- Two-Card Intent Selector ---
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(14)
+
+        self.movie_card, self.movie_select_btn = self._build_mode_card(
+            title="Movie Subtitles (For VLC & Watching)",
+            desc="Simple, clean .srt subtitles that auto-load in VLC Media Player. Pick a movie and click Create.",
+            mode_key="movie",
+        )
+        self.editor_card, self.editor_select_btn = self._build_mode_card(
+            title="Video Editing (For Creators & Editors)",
+            desc="Styled .ass subtitles with custom .ttf/.otf fonts, sizing, colors, outlines, placement & presets.",
+            mode_key="editor",
+        )
+        mode_row.addWidget(self.movie_card, 1)
+        mode_row.addWidget(self.editor_card, 1)
+        root.addLayout(mode_row)
+
+        # --- Step 1: Pick Video ---
+        step1 = QFrame()
+        step1.setProperty("card", True)
+        s1_lay = QVBoxLayout(step1)
+        s1_lay.setContentsMargins(18, 14, 18, 14)
+        s1_lay.setSpacing(10)
+
+        s1_hdr = QHBoxLayout()
+        s1_title = QLabel("1. Pick Video (.mkv or .mp4)")
+        s1_title.setProperty("role", "subtitle")
+        import_srt_btn = QPushButton("Open Existing .srt / .ass...")
+        import_srt_btn.setProperty("compact", True)
+        import_srt_btn.clicked.connect(self._browse_existing_subtitle)
+        s1_hdr.addWidget(s1_title)
+        s1_hdr.addStretch(1)
+        s1_hdr.addWidget(import_srt_btn)
+        s1_lay.addLayout(s1_hdr)
+
+        path_row = QHBoxLayout()
+        self.video_path_edit = QLineEdit()
+        self.video_path_edit.setPlaceholderText("Select a video from your Video Folder below, or click Browse...")
+        self.video_path_edit.textChanged.connect(self._update_filename_preview)
+        browse_btn = QPushButton("Browse Video...")
+        browse_btn.clicked.connect(self._browse_video)
+        path_row.addWidget(self.video_path_edit, 1)
+        path_row.addWidget(browse_btn)
+        s1_lay.addLayout(path_row)
+
+        self.folder_videos_list = QListWidget()
+        self.folder_videos_list.setMaximumHeight(110)
+        self.folder_videos_list.itemClicked.connect(self._on_quick_video_clicked)
+        s1_lay.addWidget(self.folder_videos_list)
+        root.addWidget(step1)
+
+        # --- Step 2: Language & Save Mode ---
+        step2 = QFrame()
+        step2.setProperty("card", True)
+        s2_lay = QVBoxLayout(step2)
+        s2_lay.setContentsMargins(18, 14, 18, 14)
+        s2_lay.setSpacing(10)
+
+        s2_title = QLabel("2. Language & Output Files (100% Offline)")
+        s2_title.setProperty("role", "subtitle")
+        s2_lay.addWidget(s2_title)
+
+        self.lang_group = QButtonGroup(self)
+        self.rb_english = QRadioButton("English (Default) — Offline speech-to-English")
+        self.rb_original = QRadioButton("Original Video Language — Keep spoken language (e.g., Japanese)")
+        self.rb_translate = QRadioButton("Translate to Other Languages (Strictly Offline)")
+        self.rb_english.setChecked(True)
+        for rb in (self.rb_english, self.rb_original, self.rb_translate):
+            self.lang_group.addButton(rb)
+            rb.toggled.connect(self._on_language_tier_changed)
+            s2_lay.addWidget(rb)
+
+        # Original spoken language dropdown
+        self.orig_lang_row = QWidget()
+        ol_lay = QHBoxLayout(self.orig_lang_row)
+        ol_lay.setContentsMargins(24, 0, 0, 0)
+        ol_lay.addWidget(QLabel("Spoken Language:"))
+        self.orig_lang_combo = QComboBox()
+        self.orig_lang_combo.addItem("Auto-Detect", "")
+        for code, name in sorted(LANGUAGE_NAMES.items(), key=lambda x: x[1]):
+            self.orig_lang_combo.addItem(f"{name} ({code})", code)
+        self.orig_lang_combo.currentIndexChanged.connect(self._update_filename_preview)
+        ol_lay.addWidget(self.orig_lang_combo)
+        ol_lay.addStretch(1)
+        s2_lay.addWidget(self.orig_lang_row)
+
+        # Offline target language selector (tier 3)
+        self.translate_box = QWidget()
+        tl_lay = QVBoxLayout(self.translate_box)
+        tl_lay.setContentsMargins(24, 0, 0, 0)
+        tl_lay.setSpacing(6)
+        tl_hdr = QHBoxLayout()
+        tl_hdr.addWidget(QLabel("Select Offline Target Languages:"))
+        packs_btn = QPushButton("Manage Offline Packs...")
+        packs_btn.setProperty("compact", True)
+        packs_btn.clicked.connect(self.open_pack_manager_requested.emit)
+        tl_hdr.addStretch(1)
+        tl_hdr.addWidget(packs_btn)
+        tl_lay.addLayout(tl_hdr)
+
+        self.target_lang_list = QListWidget()
+        self.target_lang_list.setMaximumHeight(92)
+        self.target_lang_list.itemChanged.connect(self._update_filename_preview)
+        tl_lay.addWidget(self.target_lang_list)
+        s2_lay.addWidget(self.translate_box)
+
+        # Save Mode: One File (Default) vs Multiple File-Languages
+        save_row = QHBoxLayout()
+        save_row.addWidget(QLabel("Save Mode:"))
+        self.rb_one_file = QRadioButton("One File (Default)")
+        self.rb_multi_file = QRadioButton("Multiple File-Languages")
+        self.rb_one_file.setChecked(True)
+        self.save_mode_group = QButtonGroup(self)
+        self.save_mode_group.addButton(self.rb_one_file)
+        self.save_mode_group.addButton(self.rb_multi_file)
+        self.rb_one_file.toggled.connect(self._update_filename_preview)
+        save_row.addWidget(self.rb_one_file)
+        save_row.addWidget(self.rb_multi_file)
+        save_row.addStretch(1)
+        s2_lay.addLayout(save_row)
+
+        self.preview_lbl = QLabel("Output preview: <video-name>-english.srt")
+        self.preview_lbl.setProperty("role", "mono")
+        self.preview_lbl.setWordWrap(True)
+        s2_lay.addWidget(self.preview_lbl)
+        root.addWidget(step2)
+
+        # --- Step 3: Quality & (Video Editing Only) Quick Style ---
+        step3 = QFrame()
+        step3.setProperty("card", True)
+        s3_lay = QVBoxLayout(step3)
+        s3_lay.setContentsMargins(18, 14, 18, 14)
+        s3_lay.setSpacing(10)
+
+        s3_title = QLabel("3. Quality & Create")
+        s3_title.setProperty("role", "subtitle")
+        s3_lay.addWidget(s3_title)
+
+        q_row = QHBoxLayout()
+        q_row.addWidget(QLabel("Speed / Accuracy:"))
+        self.quality_combo = QComboBox()
+        self.quality_combo.addItem("Fast", "fast")
+        self.quality_combo.addItem("Balanced (Recommended)", "balanced")
+        self.quality_combo.addItem("Best Accuracy", "best")
+        self.quality_combo.setCurrentIndex(1)
+        q_row.addWidget(self.quality_combo)
+        q_row.addStretch(1)
+        s3_lay.addLayout(q_row)
+
+        # Video Editing quick options (hidden in Movie mode for zero clutter)
+        self.editor_options_box = QWidget()
+        eo_lay = QVBoxLayout(self.editor_options_box)
+        eo_lay.setContentsMargins(0, 4, 0, 0)
+        eo_lay.setSpacing(8)
+
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Style Preset:"))
+        self.preset_combo = QComboBox()
+        for preset_name in STYLE_PRESETS:
+            self.preset_combo.addItem(preset_name)
+        preset_row.addWidget(self.preset_combo)
+
+        self.upload_font_btn = QPushButton("Upload Custom Font (.ttf / .otf)")
+        self.upload_font_btn.clicked.connect(self._upload_custom_font)
+        self.custom_font_lbl = QLabel("Using preset font")
+        self.custom_font_lbl.setProperty("role", "muted")
+        preset_row.addWidget(self.upload_font_btn)
+        preset_row.addWidget(self.custom_font_lbl, 1)
+        eo_lay.addLayout(preset_row)
+
+        self.also_srt_cb = QCheckBox("Also export a companion plain .srt file (for Premiere / CapCut)")
+        eo_lay.addWidget(self.also_srt_cb)
+        s3_lay.addWidget(self.editor_options_box)
+
+        # Action & Progress Row
+        act_row = QHBoxLayout()
+        self.create_btn = QPushButton("Create Subtitles")
+        self.create_btn.setProperty("accent", "primary")
+        self.create_btn.setMinimumHeight(38)
+        self.create_btn.clicked.connect(self._start_generation)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setProperty("accent", "danger")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_generation)
+
+        act_row.addWidget(self.create_btn)
+        act_row.addWidget(self.cancel_btn)
+        act_row.addStretch(1)
+        s3_lay.addLayout(act_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setVisible(False)
+        self.status_lbl = QLabel("")
+        self.status_lbl.setProperty("role", "muted")
+        s3_lay.addWidget(self.progress_bar)
+        s3_lay.addWidget(self.status_lbl)
+        root.addWidget(step3)
+
+        # --- Completion Card (Shown after generation succeeds) ---
+        self.done_card = QFrame()
+        self.done_card.setProperty("card", True)
+        self.done_card.setVisible(False)
+        dc_lay = QHBoxLayout(self.done_card)
+        dc_lay.setContentsMargins(18, 14, 18, 14)
+        self.done_msg_lbl = QLabel("Subtitles created!")
+        self.done_msg_lbl.setProperty("role", "subtitle")
+        self.done_vlc_btn = QPushButton("Open in VLC")
+        self.done_vlc_btn.setProperty("accent", "success")
+        self.done_vlc_btn.clicked.connect(self._open_last_in_vlc)
+        self.done_edit_btn = QPushButton("Edit Subtitles")
+        self.done_edit_btn.setProperty("accent", "primary")
+        self.done_edit_btn.clicked.connect(self._open_last_in_editor)
+        dc_lay.addWidget(self.done_msg_lbl, 1)
+        dc_lay.addWidget(self.done_vlc_btn)
+        dc_lay.addWidget(self.done_edit_btn)
+        root.addWidget(self.done_card)
+
+        root.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+
+        self.set_mode("movie")
+        self._on_language_tier_changed()
+
+    def _build_mode_card(self, *, title: str, desc: str, mode_key: str) -> tuple[QFrame, QPushButton]:
+        card = QFrame()
+        card.setProperty("modeCard", True)
+        card.setProperty("modeSelected", False)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(6)
+
+        t_lbl = QLabel(title)
+        t_lbl.setProperty("role", "subtitle")
+        d_lbl = QLabel(desc)
+        d_lbl.setWordWrap(True)
+        d_lbl.setProperty("role", "muted")
+        btn = QPushButton("Select")
+        btn.setProperty("compact", True)
+        btn.clicked.connect(lambda: self.set_mode(mode_key))
+
+        lay.addWidget(t_lbl)
+        lay.addWidget(d_lbl, 1)
+        lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        return card, btn
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = "editor" if mode == "editor" else "movie"
+        for card, btn, is_sel in (
+            (self.movie_card, self.movie_select_btn, self._mode == "movie"),
+            (self.editor_card, self.editor_select_btn, self._mode == "editor"),
+        ):
+            card.setProperty("modeSelected", is_sel)
+            card.style().unpolish(card)
+            card.style().polish(card)
+            btn.setText("Selected ✓" if is_sel else "Select")
+
+        self.editor_options_box.setVisible(self._mode == "editor")
+        self._update_filename_preview()
+
+    def refresh(self, settings: AppSettings) -> None:
+        self._settings = settings
+        self.set_mode(settings.default_subtitle_mode)
+        if settings.default_save_mode == "multiple":
+            self.rb_multi_file.setChecked(True)
+        else:
+            self.rb_one_file.setChecked(True)
+
+        # Populate quick video picker from configured Video Source Folder
+        self.folder_videos_list.clear()
+        vdir = Path(settings.video_source_dir) if settings.video_source_dir else None
+        if vdir and vdir.exists():
+            videos = sorted(
+                p for p in vdir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+            )
+            if videos:
+                for vp in videos:
+                    item = QListWidgetItem(vp.name)
+                    item.setData(Qt.ItemDataRole.UserRole, str(vp))
+                    self.folder_videos_list.addItem(item)
+            else:
+                self.folder_videos_list.addItem("No .mkv or .mp4 files found in your Video Folder.")
+        else:
+            self.folder_videos_list.addItem("Configure a Video Folder (top-right 'Folders') for 1-click movie picking.")
+
+        # Populate installed offline Argos languages
+        self.target_lang_list.clear()
+        installed = self.translator.list_installed_languages()
+        if not installed:
+            placeholder = QListWidgetItem("No offline language packs installed yet — click 'Manage Offline Packs...'")
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.target_lang_list.addItem(placeholder)
+        else:
+            for lang in installed:
+                item = QListWidgetItem(f"{lang.name} ({lang.code})")
+                item.setData(Qt.ItemDataRole.UserRole, (lang.code, lang.name))
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+                self.target_lang_list.addItem(item)
+
+        self._update_filename_preview()
+
+    def set_video_path(self, path: str) -> None:
+        self.video_path_edit.setText(path)
+
+    def _on_quick_video_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if data:
+            self.video_path_edit.setText(str(data))
+
+    def _browse_video(self) -> None:
+        start_dir = self._settings.video_source_dir if self._settings else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Video File",
+            start_dir,
+            "Video Files (*.mkv *.mp4);;All Files (*.*)",
+        )
+        if chosen:
+            self.video_path_edit.setText(chosen)
+
+    def _browse_existing_subtitle(self) -> None:
+        start_dir = self._settings.srt_output_dir if self._settings else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Existing Subtitle File",
+            start_dir,
+            "Subtitle Files (*.srt *.ass);;All Files (*.*)",
+        )
+        if chosen:
+            self.import_existing_requested.emit(chosen)
+
+    def _upload_custom_font(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Upload Custom Font",
+            "",
+            "Font Files (*.ttf *.otf)",
+        )
+        if not chosen:
+            return
+        try:
+            imported = self.font_manager.import_font(chosen)
+            self._custom_font_path = str(imported.path)
+            self.custom_font_lbl.setText(f"Uploaded: {imported.family} ({imported.path.name})")
+        except Exception as exc:
+            QMessageBox.warning(self, "Font Upload Failed", str(exc))
+
+    def _on_language_tier_changed(self) -> None:
+        self.orig_lang_row.setVisible(self.rb_original.isChecked())
+        self.translate_box.setVisible(self.rb_translate.isChecked())
+        self._update_filename_preview()
+
+    def _selected_target_languages(self) -> list[tuple[str, str]]:
+        if not self.rb_translate.isChecked():
+            return []
+        selected: list[tuple[str, str]] = []
+        for i in range(self.target_lang_list.count()):
+            item = self.target_lang_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                data = item.data(Qt.ItemDataRole.UserRole)
+                if data:
+                    selected.append(tuple(data))
+        return selected
+
+    def _resolve_output_dir(self, video_path: Path) -> Path:
+        if self._settings and not self._settings.save_next_to_video and self._settings.srt_output_dir:
+            return Path(self._settings.srt_output_dir)
+        return video_path.parent
+
+    def _update_filename_preview(self) -> None:
+        raw_video = self.video_path_edit.text().strip() or "movie.mkv"
+        vpath = Path(raw_video)
+        out_dir = self._resolve_output_dir(vpath)
+        save_mode = "multiple" if self.rb_multi_file.isChecked() else "single"
+
+        if self.rb_original.isChecked():
+            code = str(self.orig_lang_combo.currentData() or "")
+            base_lang = LANGUAGE_NAMES.get(code, "original") if code else "original"
+        else:
+            base_lang = "English"
+
+        targets = self._selected_target_languages()
+        names: list[str] = []
+        if save_mode == "multiple" and targets:
+            names.append(build_output_subtitle_path(out_dir, vpath, base_lang, self._mode).name)
+            for _, label in targets:
+                names.append(build_output_subtitle_path(out_dir, vpath, label, self._mode).name)
+        elif targets:
+            names.append(build_output_subtitle_path(out_dir, vpath, targets[0][1], self._mode).name)
+        else:
+            names.append(build_output_subtitle_path(out_dir, vpath, base_lang, self._mode).name)
+
+        self.preview_lbl.setText("Output preview: " + ", ".join(names))
+
+    def _start_generation(self) -> None:
+        raw_video = self.video_path_edit.text().strip()
+        if not raw_video or not Path(raw_video).exists():
+            QMessageBox.warning(self, "No Video Selected", "Please select a valid .mkv or .mp4 file first.")
+            return
+
+        vpath = Path(raw_video)
+        out_dir = self._resolve_output_dir(vpath)
+        style: SubtitleStyle | None = None
+        if self._mode == "editor":
+            preset_name = self.preset_combo.currentText()
+            base_preset = STYLE_PRESETS.get(preset_name, SubtitleStyle())
+            style = SubtitleStyle.from_dict(base_preset.to_dict())
+            if self._custom_font_path:
+                style.font_path = self._custom_font_path
+                style.font_family = self.font_manager.register_font(self._custom_font_path)
+
+        lang_mode = "original" if self.rb_original.isChecked() else "english"
+        src_lang = str(self.orig_lang_combo.currentData() or "") or None if lang_mode == "original" else None
+        opts = TranscriptionOptions(
+            language_mode=lang_mode,
+            source_language=src_lang,
+            quality=str(self.quality_combo.currentData() or "balanced"),
+            subtitle_mode=self._mode,
+            style=style,
+        )
+
+        self.done_card.setVisible(False)
+        self.create_btn.setEnabled(False)
+        self.cancel_btn.setVisible(True)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText("Starting offline transcription...")
+        self._last_video_path = str(vpath)
+
+        self._worker = TranscriptionWorker(
+            video_path=vpath,
+            output_dir=out_dir,
+            options=opts,
+            target_languages=self._selected_target_languages(),
+            save_mode="multiple" if self.rb_multi_file.isChecked() else "single",
+            also_export_srt=(self._mode == "editor" and self.also_srt_cb.isChecked()),
+            translator=self.translator,
+            parent=self,
+        )
+        self._worker.progress.connect(self._on_progress)
+        self._worker.finished_ok.connect(self._on_finished)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.cancelled.connect(self._on_cancelled)
+        self._worker.start()
+
+    def _cancel_generation(self) -> None:
+        if self._worker:
+            self._worker.request_cancel()
+            self.status_lbl.setText("Cancelling...")
+
+    def _on_progress(self, frac: float, msg: str) -> None:
+        self.progress_bar.setValue(max(0, min(100, int(frac * 100))))
+        self.status_lbl.setText(msg)
+
+    def _on_finished(self, exported: list) -> None:
+        self.create_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.progress_bar.setValue(100)
+        self._last_exported = exported
+
+        if self._mode == "editor" and self._custom_font_path and exported:
+            self.font_manager.copy_font_alongside(self._custom_font_path, exported[0][1])
+
+        names = ", ".join(p.name for _, p in exported)
+        self.done_msg_lbl.setText(f"Done! Created: {names}")
+        self.done_card.setVisible(True)
+        self.generation_completed.emit(exported, self._last_video_path)
+
+    def _on_failed(self, err: str) -> None:
+        self.create_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.status_lbl.setText("")
+        QMessageBox.critical(self, "Transcription Failed", err)
+
+    def _on_cancelled(self) -> None:
+        self.create_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        self.progress_bar.setVisible(False)
+        self.status_lbl.setText("Cancelled.")
+
+    def _open_last_in_vlc(self) -> None:
+        if self._last_exported and self._last_video_path:
+            self.open_in_vlc_requested.emit(self._last_video_path, str(self._last_exported[0][1]))
+
+    def _open_last_in_editor(self) -> None:
+        if self._last_exported:
+            self.import_existing_requested.emit(str(self._last_exported[0][1]))
