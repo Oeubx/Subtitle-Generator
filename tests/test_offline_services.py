@@ -108,6 +108,36 @@ def test_transcriber_cuda_runtime_error_falls_back_to_cpu(tmp_path: Path) -> Non
     assert "cpu" in attempts
 
 
+def test_transcriber_mid_inference_cublas_error_falls_back_to_cpu(tmp_path: Path, monkeypatch) -> None:
+    from subtitle_generator.services.hardware import HardwareProfile
+
+    video = tmp_path / "movie.mkv"
+    video.write_bytes(b"dummy")
+    devices_used: list[str] = []
+
+    class _LazyCublasModel(_FakeWhisperModel):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.device = kwargs["device"]
+            devices_used.append(self.device)
+
+        def transcribe(self, audio: Any, **kwargs: Any):
+            if self.device == "cuda":
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+            return super().transcribe(audio, **kwargs)
+
+    monkeypatch.setattr(
+        "subtitle_generator.services.transcriber.detect_hardware",
+        lambda preferred_device="auto": HardwareProfile("cuda", "float16", 4, 1, "small"),
+    )
+
+    svc = TranscriptionService(model_factory=_LazyCublasModel, cache_dir=tmp_path / "cache")
+    res = svc.transcribe_file(video, TranscriptionOptions(preferred_device="auto"))
+    assert devices_used == ["cuda", "cpu"]
+    assert res.hardware.device == "cpu"
+    assert len(res.document.cues) == 2
+
+
 def test_offline_translator_preserves_timings_and_exports_single_and_multi(tmp_path: Path) -> None:
     video = tmp_path / "demo-movie.mkv"
     video.write_bytes(b"dummy")

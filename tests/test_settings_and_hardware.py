@@ -74,6 +74,15 @@ def test_hardware_detection_cuda_and_cpu_fallback() -> None:
     error_fallback = detect_hardware(preferred_device="auto", cuda_probe=broken_probe)
     assert error_fallback.device == "cpu"
 
+    # GPU detected, but cublas64_12.dll runtime missing -> falls back cleanly to CPU
+    missing_dll = detect_hardware(
+        preferred_device="auto",
+        cuda_probe=lambda: 1,
+        runtime_probe=lambda: False,
+    )
+    assert missing_dll.device == "cpu"
+    assert missing_dll.compute_type == "int8"
+
 
 def test_about_info_placeholders_present() -> None:
     assert about_info.APP_NAME == "Subtitle Generator"

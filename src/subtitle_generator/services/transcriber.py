@@ -326,49 +326,71 @@ class TranscriptionService:
                 )
             )
 
-        segments, info = model.transcribe(
-            audio_input,
-            task=task,
-            language=lang_arg,
-            vad_filter=opts.vad_filter,
-        )
-
-        total_duration = float(getattr(info, "duration", 0.0) or audio_duration or 0.0)
-        detected_code = str(getattr(info, "language", "") or lang_arg or "en").lower()
-
-        cues: list[SubtitleCue] = []
-        for seg in segments:
-            if cancel_check and cancel_check():
-                raise TranscriptionCancelledError("Transcription cancelled by user.")
-
-            text = str(getattr(seg, "text", "")).strip()
-            if not text:
-                continue
-
-            start_ms = max(0, int(round(float(seg.start) * 1000)))
-            end_ms = max(start_ms + 100, int(round(float(seg.end) * 1000)))
-            cue = SubtitleCue(index=len(cues) + 1, start_ms=start_ms, end_ms=end_ms, text=text)
-            cues.append(cue)
-
-            if cue_cb:
-                cue_cb(cue)
-            if total_duration > 0:
-                seg_end = min(total_duration, float(seg.end))
-                frac = min(0.99, seg_end / total_duration)
-                msg = f"Transcribing on {used_profile.display_label}..."
-                if update_cb:
-                    update_cb(
-                        ProgressUpdate(
-                            stage="transcribing",
-                            fraction=frac,
-                            message=msg,
-                            processed=seg_end,
-                            total=total_duration,
-                            cues_count=len(cues),
+        def _run_inference(active_model: Any, active_profile: HardwareProfile) -> tuple[list[SubtitleCue], float, str]:
+            segments, info = active_model.transcribe(
+                audio_input,
+                task=task,
+                language=lang_arg,
+                vad_filter=opts.vad_filter,
+            )
+            total_dur = float(getattr(info, "duration", 0.0) or audio_duration or 0.0)
+            det_code = str(getattr(info, "language", "") or lang_arg or "en").lower()
+            out_cues: list[SubtitleCue] = []
+            for seg in segments:
+                if cancel_check and cancel_check():
+                    raise TranscriptionCancelledError("Transcription cancelled by user.")
+                text = str(getattr(seg, "text", "")).strip()
+                if not text:
+                    continue
+                start_ms = max(0, int(round(float(seg.start) * 1000)))
+                end_ms = max(start_ms + 100, int(round(float(seg.end) * 1000)))
+                cue = SubtitleCue(index=len(out_cues) + 1, start_ms=start_ms, end_ms=end_ms, text=text)
+                out_cues.append(cue)
+                if cue_cb:
+                    cue_cb(cue)
+                if total_dur > 0:
+                    seg_end = min(total_dur, float(seg.end))
+                    frac = min(0.99, seg_end / total_dur)
+                    msg = f"Transcribing on {active_profile.display_label}..."
+                    if update_cb:
+                        update_cb(
+                            ProgressUpdate(
+                                stage="transcribing",
+                                fraction=frac,
+                                message=msg,
+                                processed=seg_end,
+                                total=total_dur,
+                                cues_count=len(out_cues),
+                            )
                         )
-                    )
+                    if progress_cb:
+                        progress_cb(min(0.98, 0.10 + 0.88 * frac), f"Transcribing... ({len(out_cues)} cues)")
+            return out_cues, total_dur, det_code
+
+        try:
+            cues, total_duration, detected_code = _run_inference(model, used_profile)
+        except RuntimeError as exc:
+            err_lower = str(exc).lower()
+            is_cuda_err = any(tok in err_lower for tok in ("cublas", "cudnn", "cuda", "curand"))
+            if used_profile.device == "cuda" and is_cuda_err:
+                cpu_profile = HardwareProfile(
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=used_profile.cpu_threads,
+                    cuda_device_count=0,
+                    recommended_model=used_profile.recommended_model,
+                )
+                fallback_msg = "GPU CUDA runtime unavailable — switching cleanly to CPU (int8)..."
+                if update_cb:
+                    update_cb(ProgressUpdate(stage="loading", fraction=None, message=fallback_msg))
                 if progress_cb:
-                    progress_cb(min(0.98, 0.10 + 0.88 * frac), f"Transcribing... ({len(cues)} cues)")
+                    progress_cb(0.08, fallback_msg)
+                model, used_profile = self._get_model(
+                    model_name, cpu_profile, local_files_only=opts.local_files_only
+                )
+                cues, total_duration, detected_code = _run_inference(model, used_profile)
+            else:
+                raise
 
         out_lang_code = "en" if opts.language_mode == "english" else detected_code
         out_lang_name = language_code_to_name(out_lang_code)
