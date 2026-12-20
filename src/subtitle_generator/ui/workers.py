@@ -7,6 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
+from subtitle_generator.core.progress import ProgressUpdate
 from subtitle_generator.core.srt_model import SubtitleDocument
 from subtitle_generator.services.transcriber import (
     TranscriptionCancelledError,
@@ -23,6 +24,7 @@ class TranscriptionWorker(QThread):
     """Runs offline faster-whisper transcription (+ optional multi-language export) off the main thread."""
 
     progress = Signal(float, str)
+    progress_update = Signal(object)  # ProgressUpdate
     finished_ok = Signal(object)  # list[tuple[SubtitleDocument, Path]]
     failed = Signal(str)
     cancelled = Signal()
@@ -56,15 +58,52 @@ class TranscriptionWorker(QThread):
 
     def run(self) -> None:
         try:
+            has_targets = bool(self.target_languages)
+            transcribe_weight = 0.85 if has_targets else 0.98
+
+            def on_transcribe_update(upd: ProgressUpdate) -> None:
+                if upd.fraction is None:
+                    self.progress_update.emit(upd)
+                    self.progress.emit(0.02, upd.message)
+                else:
+                    scaled = min(0.99, upd.fraction * transcribe_weight)
+                    self.progress_update.emit(
+                        ProgressUpdate(
+                            stage=upd.stage,
+                            fraction=scaled,
+                            message=upd.message,
+                            processed=upd.processed,
+                            total=upd.total,
+                            cues_count=upd.cues_count,
+                        )
+                    )
+                    self.progress.emit(scaled, upd.message)
+
             res = self.transcriber.transcribe_file(
                 self.video_path,
                 self.options,
-                progress_cb=lambda frac, msg: self.progress.emit(frac * 0.85, msg),
+                update_cb=on_transcribe_update,
                 cancel_check=lambda: self._cancel_requested,
             )
+
             source_code = (
                 "en" if self.options.language_mode == "english" else res.detected_language_code
             )
+
+            def on_translate_progress(frac: float, msg: str) -> None:
+                scaled = min(0.99, transcribe_weight + frac * (1.0 - transcribe_weight))
+                self.progress_update.emit(
+                    ProgressUpdate(
+                        stage="translating",
+                        fraction=scaled,
+                        message=msg,
+                        processed=frac * len(res.document.cues),
+                        total=float(len(res.document.cues)),
+                        cues_count=len(res.document.cues),
+                    )
+                )
+                self.progress.emit(scaled, msg)
+
             exported = self.translator.export_documents(
                 res.document,
                 output_dir=self.output_dir,
@@ -73,10 +112,20 @@ class TranscriptionWorker(QThread):
                 target_languages=self.target_languages,
                 save_mode=self.save_mode,
                 also_export_srt=self.also_export_srt,
-                progress_cb=lambda frac, msg: self.progress.emit(0.85 + frac * 0.15, msg),
+                progress_cb=on_translate_progress,
                 cancel_check=lambda: self._cancel_requested,
             )
-            self.progress.emit(1.0, f"Saved {len(exported)} subtitle file(s).")
+
+            done_msg = f"Saved {len(exported)} subtitle file(s)."
+            self.progress_update.emit(
+                ProgressUpdate(
+                    stage="done",
+                    fraction=1.0,
+                    message=done_msg,
+                    cues_count=len(res.document.cues),
+                )
+            )
+            self.progress.emit(1.0, done_msg)
             self.finished_ok.emit(exported)
         except (TranscriptionCancelledError, TranslationCancelledError):
             self.cancelled.emit()

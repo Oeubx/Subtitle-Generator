@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from subtitle_generator.core.progress import ProgressUpdate
 from subtitle_generator.core.settings import get_app_data_dir
 from subtitle_generator.core.srt_model import SubtitleCue, SubtitleDocument, SubtitleStyle
 from subtitle_generator.services.hardware import (
@@ -73,16 +74,24 @@ def get_whisper_cache_dir() -> Path:
     return cache_dir
 
 
-def list_cached_whisper_models() -> list[str]:
+def list_cached_whisper_models(cache_dir: Path | None = None) -> list[str]:
     """List Whisper model directories already present locally for offline use."""
-    cache_dir = get_whisper_cache_dir()
-    if not cache_dir.exists():
+    root = cache_dir or get_whisper_cache_dir()
+    if not root.exists():
         return []
-    found: list[str] = []
-    for entry in sorted(cache_dir.iterdir()):
-        if entry.is_dir():
-            found.append(entry.name)
-    return found
+    return [entry.name for entry in sorted(root.iterdir()) if entry.is_dir()]
+
+
+def is_model_cached(model_name: str, cache_dir: Path | None = None) -> bool:
+    """Return True if a faster-whisper model appears already downloaded in cache_dir."""
+    root = cache_dir or get_whisper_cache_dir()
+    if not root.exists():
+        return False
+    needle = model_name.strip().lower()
+    for entry in root.iterdir():
+        if entry.is_dir() and needle in entry.name.lower():
+            return True
+    return False
 
 
 def language_code_to_name(code: str | None) -> str:
@@ -90,6 +99,41 @@ def language_code_to_name(code: str | None) -> str:
         return "English"
     clean = code.strip().lower()
     return LANGUAGE_NAMES.get(clean, clean.capitalize())
+
+
+def decode_audio_file(
+    video_path: Path | str,
+    *,
+    sample_rate: int = 16_000,
+    cancel_check: Callable[[], bool] | None = None,
+) -> np.ndarray:
+    """Decode full .mkv/.mp4 audio to 16kHz mono float32 via bundled PyAV.
+
+    Uses plain av.open() without the deprecated 'metadata_errors' argument so it
+    works seamlessly across PyAV 11 through PyAV 19+.
+    """
+    import av
+
+    chunks: list[np.ndarray] = []
+    with av.open(str(video_path)) as container:
+        audio_streams = [s for s in container.streams if s.type == "audio"]
+        if not audio_streams:
+            raise ValueError(f"No audio track found in {video_path}")
+        stream = audio_streams[0]
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=sample_rate)
+
+        for frame_idx, frame in enumerate(container.decode(stream)):
+            if frame_idx % 200 == 0 and cancel_check and cancel_check():
+                raise TranscriptionCancelledError("Transcription cancelled by user.")
+            for resampled in resampler.resample(frame):
+                arr = resampled.to_ndarray()
+                if arr.ndim == 2:
+                    arr = arr[0]
+                chunks.append(arr.astype(np.float32, copy=False))
+
+    if not chunks:
+        return np.zeros(sample_rate, dtype=np.float32)
+    return np.concatenate(chunks)
 
 
 def extract_audio_segment(
@@ -145,11 +189,14 @@ class TranscriptionService:
         self,
         model_factory: Callable[..., Any] | None = None,
         cache_dir: Path | None = None,
+        audio_decoder: Callable[..., np.ndarray] | None = None,
     ) -> None:
         self._model_factory = model_factory
         self._cache_dir = cache_dir or get_whisper_cache_dir()
+        self._audio_decoder = audio_decoder
         self._loaded_key: tuple[str, str, str] | None = None
         self._loaded_model: Any | None = None
+        self._active_profile: HardwareProfile | None = None
 
     def _get_model(
         self,
@@ -157,10 +204,10 @@ class TranscriptionService:
         profile: HardwareProfile,
         *,
         local_files_only: bool = False,
-    ) -> Any:
+    ) -> tuple[Any, HardwareProfile]:
         key = (model_name, profile.device, profile.compute_type)
-        if self._loaded_key == key and self._loaded_model is not None:
-            return self._loaded_model
+        if self._loaded_key == key and self._loaded_model is not None and self._active_profile is not None:
+            return self._loaded_model, self._active_profile
 
         factory = self._model_factory
         if factory is None:
@@ -169,6 +216,7 @@ class TranscriptionService:
             factory = WhisperModel
 
         self._cache_dir.mkdir(parents=True, exist_ok=True)
+        used_profile = profile
         try:
             model = factory(
                 model_name,
@@ -181,7 +229,7 @@ class TranscriptionService:
         except Exception:
             # Safe automatic fallback to CPU int8 if CUDA runtime fails on target PC
             if profile.device == "cuda":
-                fallback = HardwareProfile(
+                used_profile = HardwareProfile(
                     device="cpu",
                     compute_type="int8",
                     cpu_threads=profile.cpu_threads,
@@ -190,19 +238,20 @@ class TranscriptionService:
                 )
                 model = factory(
                     model_name,
-                    device=fallback.device,
-                    compute_type=fallback.compute_type,
-                    cpu_threads=fallback.cpu_threads,
+                    device=used_profile.device,
+                    compute_type=used_profile.compute_type,
+                    cpu_threads=used_profile.cpu_threads,
                     download_root=str(self._cache_dir),
                     local_files_only=local_files_only,
                 )
-                key = (model_name, fallback.device, fallback.compute_type)
+                key = (model_name, used_profile.device, used_profile.compute_type)
             else:
                 raise
 
         self._loaded_key = key
         self._loaded_model = model
-        return model
+        self._active_profile = used_profile
+        return model, used_profile
 
     def transcribe_file(
         self,
@@ -210,6 +259,7 @@ class TranscriptionService:
         options: TranscriptionOptions | None = None,
         *,
         progress_cb: Callable[[float, str], None] | None = None,
+        update_cb: Callable[[ProgressUpdate], None] | None = None,
         cue_cb: Callable[[SubtitleCue], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> TranscriptionResult:
@@ -222,26 +272,68 @@ class TranscriptionService:
         profile = detect_hardware(preferred_device=opts.preferred_device)
         model_name = opts.model_name or resolve_model_for_quality(opts.quality, profile)
 
+        cached = is_model_cached(model_name, self._cache_dir)
+        load_stage = "loading" if cached else "downloading"
+        load_msg = (
+            f"Loading cached offline model ({model_name}) on {profile.display_label}..."
+            if cached
+            else f"Downloading offline model ({model_name}, one-time setup)..."
+        )
+        if update_cb:
+            update_cb(ProgressUpdate(stage=load_stage, fraction=None, message=load_msg))
         if progress_cb:
-            progress_cb(0.02, f"Loading offline model ({model_name}) on {profile.display_label}...")
+            progress_cb(0.02, load_msg)
 
-        model = self._get_model(model_name, profile, local_files_only=opts.local_files_only)
+        model, used_profile = self._get_model(
+            model_name, profile, local_files_only=opts.local_files_only
+        )
+
+        if cancel_check and cancel_check():
+            raise TranscriptionCancelledError("Transcription cancelled by user.")
+
+        decode_msg = f"Decoding audio track ({vpath.name})..."
+        if update_cb:
+            update_cb(ProgressUpdate(stage="decoding", fraction=None, message=decode_msg))
+        if progress_cb:
+            progress_cb(0.08, decode_msg)
+
+        # Decode audio ourselves via PyAV (avoids faster-whisper's removed 'metadata_errors' kwarg on PyAV 19+)
+        if self._audio_decoder is not None:
+            audio_input: Any = self._audio_decoder(vpath, cancel_check=cancel_check)
+        elif self._model_factory is not None:
+            # Mocked unit-test model: pass path directly if no custom decoder provided
+            audio_input = str(vpath)
+        else:
+            audio_input = decode_audio_file(vpath, cancel_check=cancel_check)
+
+        audio_duration = (
+            len(audio_input) / 16_000.0 if isinstance(audio_input, np.ndarray) else 0.0
+        )
 
         # English mode uses Whisper's offline speech-to-English task='translate'
         task = "translate" if opts.language_mode == "english" else "transcribe"
         lang_arg = opts.source_language or None
 
-        if progress_cb:
-            progress_cb(0.08, "Analyzing audio...")
+        if update_cb:
+            update_cb(
+                ProgressUpdate(
+                    stage="transcribing",
+                    fraction=0.0 if audio_duration > 0 else None,
+                    message=f"Transcribing on {used_profile.display_label}...",
+                    processed=0.0,
+                    total=audio_duration,
+                    cues_count=0,
+                )
+            )
 
         segments, info = model.transcribe(
-            str(vpath),
+            audio_input,
             task=task,
             language=lang_arg,
             vad_filter=opts.vad_filter,
         )
 
-        total_duration = float(getattr(info, "duration", 0.0) or 0.0)
+        total_duration = float(getattr(info, "duration", 0.0) or audio_duration or 0.0)
         detected_code = str(getattr(info, "language", "") or lang_arg or "en").lower()
 
         cues: list[SubtitleCue] = []
@@ -260,9 +352,23 @@ class TranscriptionService:
 
             if cue_cb:
                 cue_cb(cue)
-            if progress_cb and total_duration > 0:
-                frac = min(0.98, 0.10 + 0.88 * (float(seg.end) / total_duration))
-                progress_cb(frac, f"Transcribing... ({len(cues)} cues)")
+            if total_duration > 0:
+                seg_end = min(total_duration, float(seg.end))
+                frac = min(0.99, seg_end / total_duration)
+                msg = f"Transcribing on {used_profile.display_label}..."
+                if update_cb:
+                    update_cb(
+                        ProgressUpdate(
+                            stage="transcribing",
+                            fraction=frac,
+                            message=msg,
+                            processed=seg_end,
+                            total=total_duration,
+                            cues_count=len(cues),
+                        )
+                    )
+                if progress_cb:
+                    progress_cb(min(0.98, 0.10 + 0.88 * frac), f"Transcribing... ({len(cues)} cues)")
 
         out_lang_code = "en" if opts.language_mode == "english" else detected_code
         out_lang_name = language_code_to_name(out_lang_code)
@@ -275,6 +381,17 @@ class TranscriptionService:
             video_path=vpath,
         )
 
+        if update_cb:
+            update_cb(
+                ProgressUpdate(
+                    stage="done",
+                    fraction=1.0,
+                    message=f"Finished ({len(cues)} cues).",
+                    processed=total_duration,
+                    total=total_duration,
+                    cues_count=len(cues),
+                )
+            )
         if progress_cb:
             progress_cb(1.0, f"Finished ({len(cues)} cues).")
 
@@ -283,7 +400,7 @@ class TranscriptionService:
             detected_language_code=detected_code,
             detected_language_name=language_code_to_name(detected_code),
             model_used=model_name,
-            hardware=profile,
+            hardware=used_profile,
         )
 
     def retranscribe_segment(
@@ -303,7 +420,7 @@ class TranscriptionService:
 
         profile = detect_hardware(preferred_device=opts.preferred_device)
         model_name = opts.model_name or resolve_model_for_quality(opts.quality, profile)
-        model = self._get_model(model_name, profile, local_files_only=opts.local_files_only)
+        model, _ = self._get_model(model_name, profile, local_files_only=opts.local_files_only)
 
         extractor = audio_extractor or extract_audio_segment
         audio_array = extractor(vpath, start_ms, end_ms)
