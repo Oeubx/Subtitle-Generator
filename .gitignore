@@ -1,0 +1,45 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & Distribution
+build/
+dist/
+*.spec.bak
+
+# Local AI Models, Language Packs & User Data
+models/
+*.argosmodel
+*.bin
+*.onnx
+
+# Sample Media & Generated Subtitles
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.wav
+*.mp3
+*.srt
+*.ass
+!tests/fixtures/*.srt
+!tests/fixtures/*.ass
+
+# Environment & Secrets
+.env
+.env.local
+.env.*
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
