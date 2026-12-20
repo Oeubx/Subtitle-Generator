@@ -1,0 +1,327 @@
+"""Supporting dialogs: Folder Setup, Keyboard Shortcuts, Offline Pack Manager, Shift Time, Translate."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from subtitle_generator.core.settings import AppSettings
+from subtitle_generator.services.transcriber import list_cached_whisper_models
+from subtitle_generator.services.translator import OfflineTranslationService
+from subtitle_generator.ui.workers import PackInstallWorker
+
+
+class FolderSetupDialog(QDialog):
+    """Configures Video Source Folder, Subtitle Output Folder, and Save-Next-To-Video toggle."""
+
+    def __init__(self, settings: AppSettings, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Folder References")
+        self.setMinimumWidth(520)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        intro = QLabel(
+            "Choose where your movies/videos live (for quick 1-click picking) "
+            "and where generated subtitle files should be saved."
+        )
+        intro.setWordWrap(True)
+        intro.setProperty("role", "muted")
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        # Video Source Folder
+        vid_row = QHBoxLayout()
+        self.video_dir_edit = QLineEdit(settings.video_source_dir)
+        self.video_dir_edit.setPlaceholderText("e.g., C:\\Movies or D:\\Videos")
+        vid_btn = QPushButton("Browse...")
+        vid_btn.clicked.connect(self._browse_video_dir)
+        vid_row.addWidget(self.video_dir_edit, 1)
+        vid_row.addWidget(vid_btn)
+        form.addRow("Video Source Folder:", vid_row)
+
+        # Subtitle Output Folder
+        out_row = QHBoxLayout()
+        self.output_dir_edit = QLineEdit(settings.srt_output_dir)
+        self.output_dir_edit.setPlaceholderText("e.g., C:\\Subtitles")
+        out_btn = QPushButton("Browse...")
+        out_btn.clicked.connect(self._browse_output_dir)
+        out_row.addWidget(self.output_dir_edit, 1)
+        out_row.addWidget(out_btn)
+        form.addRow("Subtitle Output Folder:", out_row)
+
+        layout.addLayout(form)
+
+        self.save_next_checkbox = QCheckBox(
+            "Save right next to the video file (auto-loads in VLC Media Player)"
+        )
+        self.save_next_checkbox.setChecked(settings.save_next_to_video)
+        layout.addWidget(self.save_next_checkbox)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setProperty("accent", "primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_video_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Video Source Folder", self.video_dir_edit.text())
+        if chosen:
+            self.video_dir_edit.setText(chosen)
+
+    def _browse_output_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Subtitle Output Folder", self.output_dir_edit.text())
+        if chosen:
+            self.output_dir_edit.setText(chosen)
+
+    def apply_to(self, settings: AppSettings) -> None:
+        settings.video_source_dir = self.video_dir_edit.text().strip()
+        settings.srt_output_dir = self.output_dir_edit.text().strip()
+        settings.save_next_to_video = self.save_next_checkbox.isChecked()
+        settings.first_run_completed = True
+
+
+class ShortcutsDialog(QDialog):
+    """Discreet keyboard shortcuts reference for video editors."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Keyboard Shortcuts")
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        title = QLabel("Editor Shortcuts")
+        title.setProperty("role", "subtitle")
+        layout.addWidget(title)
+
+        shortcuts = [
+            ("Ctrl + S", "Save current subtitle file"),
+            ("Ctrl + Z", "Undo last edit or auto-fix"),
+            ("Ctrl + Y", "Redo"),
+            ("Up / Down", "Select previous / next cue in Edit view"),
+            ("Alt + Left / Right", "Nudge selected cue Earlier (-0.1s) / Later (+0.1s)"),
+            ("Space", "Play / Pause video preview (when preview is open)"),
+        ]
+        form = QFormLayout()
+        for key, desc in shortcuts:
+            k_lbl = QLabel(key)
+            k_lbl.setProperty("role", "mono")
+            form.addRow(k_lbl, QLabel(desc))
+        layout.addLayout(form)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+
+class ShiftTimeDialog(QDialog):
+    """Shift all cue timestamps forward or backward by a millisecond offset."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Shift All Timestamps")
+        self.setMinimumWidth(360)
+
+        layout = QVBoxLayout(self)
+        info = QLabel("Shift every cue earlier (negative) or later (positive) in milliseconds.")
+        info.setWordWrap(True)
+        info.setProperty("role", "muted")
+        layout.addWidget(info)
+
+        self.delta_spin = QSpinBox()
+        self.delta_spin.setRange(-3_600_000, 3_600_000)
+        self.delta_spin.setSingleStep(100)
+        self.delta_spin.setSuffix(" ms")
+        layout.addWidget(self.delta_spin)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn:
+            ok_btn.setProperty("accent", "primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def delta_ms(self) -> int:
+        return int(self.delta_spin.value())
+
+
+class TranslateDocumentDialog(QDialog):
+    """Pick source and target offline Argos language packs to translate the active document."""
+
+    def __init__(
+        self,
+        translator: OfflineTranslationService,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Offline Translate Subtitles")
+        self.setMinimumWidth(420)
+        self.translator = translator
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        langs = self.translator.list_installed_languages()
+        self.from_combo = QComboBox()
+        self.to_combo = QComboBox()
+        for lang in langs:
+            self.from_combo.addItem(f"{lang.name} ({lang.code})", lang.code)
+            self.to_combo.addItem(f"{lang.name} ({lang.code})", lang.code)
+
+        if not langs:
+            warn = QLabel(
+                "No offline Argos language packs installed yet. "
+                "Open 'Offline Packs' to import an .argosmodel file or download packs once."
+            )
+            warn.setWordWrap(True)
+            warn.setProperty("role", "muted")
+            layout.addWidget(warn)
+
+        form = QFormLayout()
+        form.addRow("From Language:", self.from_combo)
+        form.addRow("To Language:", self.to_combo)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn:
+            ok_btn.setText("Translate Offline")
+            ok_btn.setProperty("accent", "primary")
+            ok_btn.setEnabled(len(langs) >= 2)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def from_code(self) -> str:
+        return str(self.from_combo.currentData() or "en")
+
+    @property
+    def to_code(self) -> str:
+        return str(self.to_combo.currentData() or "en")
+
+    @property
+    def target_name(self) -> str:
+        raw = self.to_combo.currentText()
+        return raw.split(" (")[0] if " (" in raw else raw
+
+
+class OfflinePackManagerDialog(QDialog):
+    """Manage local Whisper models and strictly offline Argos .argosmodel language packs."""
+
+    def __init__(
+        self,
+        translator: OfflineTranslationService,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Offline Models & Language Packs")
+        self.setMinimumSize(540, 440)
+        self.translator = translator
+        self._worker: PackInstallWorker | None = None
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        lbl_argos = QLabel("Installed Offline Translation Languages (Argos Translate)")
+        lbl_argos.setProperty("role", "subtitle")
+        layout.addWidget(lbl_argos)
+
+        self.lang_list = QListWidget()
+        layout.addWidget(self.lang_list)
+
+        btn_row = QHBoxLayout()
+        self.import_btn = QPushButton("Import .argosmodel from File (Offline)")
+        self.import_btn.setProperty("accent", "primary")
+        self.import_btn.clicked.connect(self._import_local_pack)
+        btn_row.addWidget(self.import_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+        lbl_whisper = QLabel("Cached Offline Speech Models (faster-whisper)")
+        lbl_whisper.setProperty("role", "subtitle")
+        layout.addWidget(lbl_whisper)
+
+        self.whisper_list = QListWidget()
+        self.whisper_list.setMaximumHeight(110)
+        layout.addWidget(self.whisper_list)
+
+        self.status_label = QLabel("")
+        self.status_label.setProperty("role", "muted")
+        layout.addWidget(self.status_label)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.lang_list.clear()
+        installed = self.translator.list_installed_languages()
+        if not installed:
+            self.lang_list.addItem("No offline language packs installed yet.")
+        else:
+            for lang in installed:
+                self.lang_list.addItem(f"{lang.name} ({lang.code})")
+
+        self.whisper_list.clear()
+        models = list_cached_whisper_models()
+        if not models:
+            self.whisper_list.addItem("Models are cached locally automatically on first use.")
+        else:
+            for name in models:
+                self.whisper_list.addItem(name)
+
+    def _import_local_pack(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Offline Argos Language Pack",
+            "",
+            "Argos Model (*.argosmodel)",
+        )
+        if not chosen:
+            return
+        self.import_btn.setEnabled(False)
+        self.status_label.setText(f"Installing {Path(chosen).name}...")
+        self._worker = PackInstallWorker(local_file=Path(chosen), translator=self.translator, parent=self)
+        self._worker.finished_ok.connect(self._on_install_ok)
+        self._worker.failed.connect(self._on_install_fail)
+        self._worker.start()
+
+    def _on_install_ok(self, message: str) -> None:
+        self.import_btn.setEnabled(True)
+        self.status_label.setText(message)
+        self.refresh()
+
+    def _on_install_fail(self, err: str) -> None:
+        self.import_btn.setEnabled(True)
+        self.status_label.setText("")
+        QMessageBox.warning(self, "Install Failed", err)
