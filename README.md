@@ -26,6 +26,37 @@ A **100% offline**, cross-device PC/laptop desktop application for generating, e
 
 ---
 
+## Quickstart (Development)
+
+Requires **Python 3.12** (`>=3.10,<3.13`):
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m subtitle_generator
+```
+
+### Running Tests
+
+```powershell
+.\.venv\Scripts\pytest.exe -v
+```
+
+### Offline Language Packs (Argos Translate)
+
+- All translation runs **100% offline** once `.argosmodel` packs are installed.
+- Open **ADD -> Translate to Other Languages -> Manage Offline Packs...** and click **Import `.argosmodel` from File (Offline)** for air-gapped PCs.
+
+### Building a Standalone Windows Desktop App (`.exe`)
+
+```powershell
+.\.venv\Scripts\pyinstaller.exe --noconfirm ./packaging/subtitle_generator.spec
+```
+
+Outputs a self-contained bundle at `./dist/SubtitleGenerator/SubtitleGenerator.exe` (no Python, FFmpeg, or CUDA install required on the target PC/laptop).
+
+---
+
 ## Documentation & Backlogs
 
 - Governance & Agent Rules: [`./AGENTS.md`](./AGENTS.md)

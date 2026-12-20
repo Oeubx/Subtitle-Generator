@@ -107,3 +107,40 @@ def test_edit_view_bond_paper_autofix_undo_and_ass_style(qtbot, tmp_path: Path) 
     reloaded = load_subtitle(saved_path)
     assert reloaded.mode == "editor"
     assert reloaded.style.font_size == 60
+    # Verify Check && Fix escaped ampersand and active ratio state
+    assert "&&" in win.edit_view.check_fix_btn.text()
+    assert win.edit_view.ratio_9_16_btn.isChecked() is True
+    assert win.edit_view.ratio_16_9_btn.isChecked() is False
+
+
+def test_add_navigation_survives_inaccessible_video_folder(qtbot, tmp_path: Path, monkeypatch) -> None:
+    store = SettingsStore(config_path=tmp_path / "settings.json")
+    settings = store.load()
+    settings.first_run_completed = True
+    settings.video_source_dir = str(tmp_path / "restricted_movies")
+    store.save(settings)
+
+    win = MainWindow(
+        settings_store=store,
+        font_manager=FontManager(fonts_dir=tmp_path / "fonts"),
+        prompt_first_run=False,
+    )
+    qtbot.addWidget(win)
+
+    orig_exists = Path.exists
+
+    def deny_restricted(self: Path) -> bool:
+        if self.name == "restricted_movies":
+            raise PermissionError("Access is denied")
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", deny_restricted)
+
+    # Clicking ADD and + Create New Subtitles must still navigate cleanly to AddView
+    win.add_nav_btn.click()
+    assert win.stack.currentWidget() is win.add_view
+    assert "Cannot read Video Folder" in win.add_view.folder_videos_list.item(0).text()
+
+    win.show_home()
+    win.home_view.go_add_requested.emit()
+    assert win.stack.currentWidget() is win.add_view
