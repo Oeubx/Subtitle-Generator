@@ -39,14 +39,14 @@ It serves two primary audiences cleanly:
   - `development`: integration branch.
   - `feature/<slug>`, `fix/<slug>`, `docs/<slug>`: working branches cut from `development`.
 - **Commit Grammar**:
-  All commits MUST follow Conventional Commits with the canonical backlog code from `./docs/backlogs/SUBGEN_Sprint_Backlogs_Commit_Reference.md`:
+  All commits MUST follow Conventional Commits with the canonical backlog code from `./docs/backlogs/SG_Sprint_Backlogs_Commit_Reference.md`:
 
   ```text
-  <type>(<scope>): <concise description in past-tense> [SUBGEN-M#-F#]
+  <type>(<scope>): <concise description in past-tense> [SG-M#-F#]
   ```
 
 - **Commit Safety**:
-  - Follow `./.agents/skills/git-commits/SKILL.md`.
+  - Follow the `git-delivery` workflow (`./.agents/skills/backlog-specs/`, `./.agents/skills/git-commits/`, `./.agents/skills/github-pr/`) configured in `./.agents/git-delivery.config.json`.
   - Never run `git commit` or `git push` without explicit user confirmation.
   - Write commit message files strictly as **UTF-8 without BOM**.
 
@@ -54,6 +54,8 @@ It serves two primary audiences cleanly:
 
 ## 4. Workspace Skills
 
-- `./.agents/skills/git-commits/SKILL.md` — Backlog-linked commit drafting and execution.
-- `./.agents/skills/implement/` *(Phase 2)* — Disciplined post-`/plan` implementation workflow.
-- `./.agents/skills/responsive-ui/` *(Phase 2)* — Responsive layout and spacing audits.
+- `./.agents/skills/backlog-specs/` (`git-delivery`) — Keeps `./docs/backlogs/SG_Sprint_Backlogs_Commit_Reference.md` and module/feature specs synchronized.
+- `./.agents/skills/git-commits/` (`git-delivery`) — Backlog-linked commit drafting and gated execution (`[SG-M#-F#]`).
+- `./.agents/skills/github-pr/` (`git-delivery`) — Evidence-based PR drafting and release promotions (`development -> staging -> main`).
+- `./.agents/skills/implement/` — Disciplined post-`/plan` implementation workflow.
+- `./.agents/skills/responsive-ui/` — Responsive layout and spacing audits.

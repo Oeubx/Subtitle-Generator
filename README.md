@@ -29,8 +29,8 @@ A **100% offline**, cross-device PC/laptop desktop application for generating, e
 ## Documentation & Backlogs
 
 - Governance & Agent Rules: [`./AGENTS.md`](./AGENTS.md)
-- Canonical Sprint Backlogs & Commit Reference: [`./docs/backlogs/SUBGEN_Sprint_Backlogs_Commit_Reference.md`](./docs/backlogs/SUBGEN_Sprint_Backlogs_Commit_Reference.md)
-- Git Commit Skill: [`./.agents/skills/git-commits/SKILL.md`](./.agents/skills/git-commits/SKILL.md)
+- Canonical Sprint Backlogs & Commit Reference: [`./docs/backlogs/SG_Sprint_Backlogs_Commit_Reference.md`](./docs/backlogs/SG_Sprint_Backlogs_Commit_Reference.md)
+- Git Delivery Skills (`git-delivery`): [`./.agents/skills/backlog-specs/SKILL.md`](./.agents/skills/backlog-specs/SKILL.md), [`./.agents/skills/git-commits/SKILL.md`](./.agents/skills/git-commits/SKILL.md), [`./.agents/skills/github-pr/SKILL.md`](./.agents/skills/github-pr/SKILL.md)
 
 ---
 
