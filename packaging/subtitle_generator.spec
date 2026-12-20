@@ -10,8 +10,12 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 ROOT = Path(SPECPATH).parent
 SRC_ENTRY = ROOT / "src" / "subtitle_generator" / "__main__.py"
+ASSETS_DIR = ROOT / "assets"
+ICON_FILE = ASSETS_DIR / "app_icon.ico"
 
 datas = []
+if ASSETS_DIR.exists():
+    datas.append((str(ASSETS_DIR), "assets"))
 binaries = []
 hiddenimports = [
     "PySide6.QtMultimedia",
@@ -54,6 +58,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    icon=str(ICON_FILE) if ICON_FILE.exists() else None,
 )
 
 coll = COLLECT(

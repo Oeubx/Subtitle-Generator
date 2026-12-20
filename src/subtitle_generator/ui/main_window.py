@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.resources import get_app_icon_path
 from subtitle_generator.core.settings import SettingsStore
 from subtitle_generator.services.translator import OfflineTranslationService
 from subtitle_generator.services.vlc_helper import launch_in_vlc
@@ -53,6 +54,11 @@ class MainWindow(QMainWindow):
         self.resize(1120, 740)
         self.setMinimumSize(860, 580)
         self.setAcceptDrops(True)
+
+        icon_path = get_app_icon_path()
+        self._app_icon = QIcon(str(icon_path)) if icon_path is not None else QIcon()
+        if not self._app_icon.isNull():
+            self.setWindowIcon(self._app_icon)
 
         self.settings_store = settings_store or SettingsStore()
         self.settings = self.settings_store.load()
@@ -156,9 +162,12 @@ class MainWindow(QMainWindow):
         self._tray_icon: QSystemTrayIcon | None = None
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray_icon = QSystemTrayIcon(self)
-            self._tray_icon.setIcon(
-                self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
+            tray_icon = (
+                self._app_icon
+                if not self._app_icon.isNull()
+                else self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
             )
+            self._tray_icon.setIcon(tray_icon)
             self._tray_icon.setToolTip("Subtitle Generator")
             self._tray_icon.messageClicked.connect(self._restore_from_notification)
             self._tray_icon.show()

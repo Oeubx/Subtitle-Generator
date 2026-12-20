@@ -208,3 +208,10 @@ def test_moving_progress_eta_close_blocker_and_background_toast(qtbot, tmp_path:
     if win._tray_icon is not None:
         assert fired is True
         assert len(sent_toasts) == 1
+
+    # 4. Custom scroll app icon loads cleanly
+    from subtitle_generator.core.resources import get_app_icon_path
+
+    icon_path = get_app_icon_path()
+    assert icon_path is not None and icon_path.exists()
+    assert win.windowIcon().isNull() is False
