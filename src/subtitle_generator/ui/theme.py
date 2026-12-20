@@ -71,6 +71,7 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
 }
 
 QProgressBar {
+    border: 1px solid #CCCCCC;
     border-radius: 5px;
     text-align: center;
     height: 18px;
@@ -78,6 +79,7 @@ QProgressBar {
 QProgressBar::chunk {
     background-color: #2563EB;
     border-radius: 4px;
+    margin: 1px;
 }
 
 QLabel, QCheckBox, QRadioButton {

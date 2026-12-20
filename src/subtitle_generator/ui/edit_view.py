@@ -542,6 +542,18 @@ class EditView(QWidget):
     # ------------------------------------------------------------------
     # Document Loading, Saving & Undo/Redo
     # ------------------------------------------------------------------
+    def is_busy(self) -> bool:
+        retrans = self._retranscribe_worker is not None and self._retranscribe_worker.isRunning()
+        transl = self._translate_worker is not None and self._translate_worker.isRunning()
+        return retrans or transl
+
+    def cancel_and_wait(self, timeout_ms: int = 3_000) -> None:
+        if self._translate_worker is not None and self._translate_worker.isRunning():
+            self._translate_worker.request_cancel()
+            self._translate_worker.wait(timeout_ms)
+        if self._retranscribe_worker is not None and self._retranscribe_worker.isRunning():
+            self._retranscribe_worker.wait(timeout_ms)
+
     def load_file(self, path: str | Path, *, video_path: str | None = None) -> None:
         doc = load_subtitle(path)
         if video_path:

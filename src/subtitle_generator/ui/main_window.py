@@ -5,14 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QStyle,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -86,6 +89,14 @@ class MainWindow(QMainWindow):
 
         nav_lay.addStretch(1)
 
+        self.busy_pill_btn = QPushButton("")
+        self.busy_pill_btn.setProperty("accent", "primary")
+        self.busy_pill_btn.setProperty("compact", True)
+        self.busy_pill_btn.setVisible(False)
+        self.busy_pill_btn.setToolTip("Background job running — click to view progress")
+        self.busy_pill_btn.clicked.connect(self.show_add)
+        nav_lay.addWidget(self.busy_pill_btn)
+
         self.folders_btn = QPushButton("Folders")
         self.folders_btn.setProperty("compact", True)
         self.folders_btn.clicked.connect(self.open_folder_setup)
@@ -132,12 +143,25 @@ class MainWindow(QMainWindow):
         self.view_all_view.remove_recent_requested.connect(self._remove_recent)
 
         self.add_view.generation_completed.connect(self._on_generation_completed)
+        self.add_view.generation_failed.connect(self._on_generation_failed)
+        self.add_view.busy_status_changed.connect(self._on_busy_status_changed)
         self.add_view.import_existing_requested.connect(self.open_subtitle_in_editor)
         self.add_view.open_in_vlc_requested.connect(self.open_in_vlc)
         self.add_view.open_pack_manager_requested.connect(self.open_pack_manager)
 
         self.edit_view.document_saved.connect(self._on_document_saved)
         self.edit_view.open_in_vlc_requested.connect(self.open_in_vlc)
+
+        # Native OS tray icon for bottom-right background toast notifications
+        self._tray_icon: QSystemTrayIcon | None = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_icon = QSystemTrayIcon(self)
+            self._tray_icon.setIcon(
+                self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
+            )
+            self._tray_icon.setToolTip("Subtitle Generator")
+            self._tray_icon.messageClicked.connect(self._restore_from_notification)
+            self._tray_icon.show()
 
         self.apply_theme(self.settings.theme)
         self._refresh_all_views()
@@ -233,6 +257,35 @@ class MainWindow(QMainWindow):
         self.settings_store.save(self.settings)
         self.show_edit()
 
+    def _on_busy_status_changed(self, is_busy: bool, label: str) -> None:
+        self.busy_pill_btn.setVisible(is_busy)
+        if is_busy:
+            self.busy_pill_btn.setText(f"● {label}")
+
+    def has_active_jobs(self) -> bool:
+        return self.add_view.is_busy() or self.edit_view.is_busy()
+
+    def _restore_from_notification(self) -> None:
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def notify_if_background(self, title: str, body: str) -> bool:
+        """Show a native bottom-right OS toast notification when minimized or inactive."""
+        if not (self.isMinimized() or not self.isActiveWindow()):
+            return False
+        QApplication.alert(self)
+        if self._tray_icon is not None and self._tray_icon.supportsMessages():
+            self._tray_icon.showMessage(
+                title,
+                body,
+                QSystemTrayIcon.MessageIcon.Information,
+                8_000,
+            )
+            return True
+        return False
+
     def _on_generation_completed(self, exported: list, video_path: str) -> None:
         for doc, path in exported:
             self.settings.add_recent(
@@ -245,6 +298,44 @@ class MainWindow(QMainWindow):
         self.settings_store.save(self.settings)
         self.home_view.refresh(self.settings)
         self.view_all_view.refresh(self.settings)
+
+        if exported:
+            names = ", ".join(p.name for _, p in exported)
+            cue_count = len(exported[0][0].cues)
+            self.notify_if_background(
+                "Subtitle Generator",
+                f"Subtitles finished: {names} ({cue_count} cues)",
+            )
+
+    def _on_generation_failed(self, err: str) -> None:
+        self.notify_if_background(
+            "Subtitle Generator",
+            f"Subtitle generation stopped: {err[:120]}",
+        )
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self.has_active_jobs():
+            box = QMessageBox(self)
+            box.setWindowTitle("Subtitle Generation In Progress")
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setText("A subtitle task is currently running in the background.")
+            box.setInformativeText(
+                "Closing now will cancel the ongoing transcription/translation. "
+                "You can safely minimize the app instead."
+            )
+            keep_btn = box.addButton("Keep Running", QMessageBox.ButtonRole.RejectRole)
+            close_btn = box.addButton("Cancel Job && Close", QMessageBox.ButtonRole.DestructiveRole)
+            box.setDefaultButton(keep_btn)
+            box.exec()
+            if box.clickedButton() is not close_btn:
+                event.ignore()
+                return
+            self.add_view.cancel_and_wait()
+            self.edit_view.cancel_and_wait()
+
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+        event.accept()
 
     def _on_document_saved(self, doc, path: str) -> None:
         self.settings.add_recent(

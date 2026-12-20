@@ -144,3 +144,67 @@ def test_add_navigation_survives_inaccessible_video_folder(qtbot, tmp_path: Path
     win.show_home()
     win.home_view.go_add_requested.emit()
     assert win.stack.currentWidget() is win.add_view
+
+
+def test_moving_progress_eta_close_blocker_and_background_toast(qtbot, tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QMessageBox
+
+    from subtitle_generator.core.progress import ProgressUpdate
+
+    store = SettingsStore(config_path=tmp_path / "settings.json")
+    win = MainWindow(
+        settings_store=store,
+        font_manager=FontManager(fonts_dir=tmp_path / "fonts"),
+        prompt_first_run=False,
+    )
+    qtbot.addWidget(win)
+
+    # 1. Indeterminate moving pulse -> determinate % + ETA
+    win.add_view.apply_progress_update(
+        ProgressUpdate(stage="downloading", fraction=None, message="Downloading model...")
+    )
+    assert win.add_view.progress_bar.minimum() == 0
+    assert win.add_view.progress_bar.maximum() == 0
+    assert win.busy_pill_btn.isHidden() is False
+
+    win.add_view.apply_progress_update(
+        ProgressUpdate(
+            stage="transcribing",
+            fraction=0.5,
+            message="Transcribing...",
+            processed=30.0,
+            total=60.0,
+            cues_count=12,
+        )
+    )
+    assert win.add_view.progress_bar.maximum() == 100
+    assert win.add_view.progress_bar.value() == 50
+    assert "12 cues" in win.add_view.eta_lbl.text()
+
+    # 2. Close blocker prevents accidental exit when a job is active
+    monkeypatch.setattr(win, "has_active_jobs", lambda: True)
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)  # user keeps running
+    ev = QCloseEvent()
+    win.closeEvent(ev)
+    assert ev.isAccepted() is False
+
+    # 3. Background toast fires when inactive/minimized and stays silent when active
+    sent_toasts: list[tuple[str, str]] = []
+    if win._tray_icon is not None:
+        monkeypatch.setattr(win._tray_icon, "supportsMessages", lambda: True)
+        monkeypatch.setattr(
+            win._tray_icon,
+            "showMessage",
+            lambda title, body, *a, **kw: sent_toasts.append((title, body)),
+        )
+
+    monkeypatch.setattr(win, "isMinimized", lambda: False)
+    monkeypatch.setattr(win, "isActiveWindow", lambda: True)
+    assert win.notify_if_background("Subtitle Generator", "Done") is False
+
+    monkeypatch.setattr(win, "isMinimized", lambda: True)
+    fired = win.notify_if_background("Subtitle Generator", "Subtitles finished: demo.srt")
+    if win._tray_icon is not None:
+        assert fired is True
+        assert len(sent_toasts) == 1

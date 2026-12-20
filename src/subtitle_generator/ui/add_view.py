@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -26,6 +26,12 @@ from PySide6.QtWidgets import (
 )
 
 from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.progress import (
+    EtaEstimator,
+    ProgressUpdate,
+    format_duration_short,
+    format_media_clock,
+)
 from subtitle_generator.core.settings import AppSettings
 from subtitle_generator.core.srt_model import (
     STYLE_PRESETS,
@@ -43,6 +49,8 @@ class AddView(QWidget):
     """Dual-audience ADD screen serving basic movie watchers and video editors."""
 
     generation_completed = Signal(object, str)  # (list[tuple[SubtitleDocument, Path]], video_path)
+    generation_failed = Signal(str)
+    busy_status_changed = Signal(bool, str)  # (is_busy, short_label)
     import_existing_requested = Signal(str)
     open_in_vlc_requested = Signal(str, str)
     open_pack_manager_requested = Signal()
@@ -63,6 +71,14 @@ class AddView(QWidget):
         self._worker: TranscriptionWorker | None = None
         self._last_exported: list[tuple[object, Path]] = []
         self._last_video_path: str = ""
+        self._eta: EtaEstimator | None = None
+        self._current_stage: str = ""
+        self._current_stage_msg: str = ""
+        self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+        self._spinner_idx: int = 0
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(120)
+        self._anim_timer.timeout.connect(self._tick_loading_animation)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -271,8 +287,12 @@ class AddView(QWidget):
         self.progress_bar.setVisible(False)
         self.status_lbl = QLabel("")
         self.status_lbl.setProperty("role", "muted")
+        self.eta_lbl = QLabel("")
+        self.eta_lbl.setProperty("role", "mono")
+        self.eta_lbl.setVisible(False)
         s3_lay.addWidget(self.progress_bar)
         s3_lay.addWidget(self.status_lbl)
+        s3_lay.addWidget(self.eta_lbl)
         root.addWidget(step3)
 
         # --- Completion Card (Shown after generation succeeds) ---
@@ -337,8 +357,20 @@ class AddView(QWidget):
         self.editor_options_box.setVisible(self._mode == "editor")
         self._update_filename_preview()
 
+    def is_busy(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def cancel_and_wait(self, timeout_ms: int = 3_000) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(timeout_ms)
+        self._stop_loading_ui()
+
     def refresh(self, settings: AppSettings, *, force_reload_packs: bool = False) -> None:
         self._settings = settings
+        # Never reset form/progress state if a background job is actively running
+        if self.is_busy():
+            return
         self.set_mode(settings.default_subtitle_mode)
         if settings.default_save_mode == "multiple":
             self.rb_multi_file.setChecked(True)
@@ -525,9 +557,17 @@ class AddView(QWidget):
         self.create_btn.setEnabled(False)
         self.cancel_btn.setVisible(True)
         self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self.status_lbl.setText("Starting offline transcription...")
+        self.progress_bar.setRange(0, 0)  # Indeterminate moving pulse until segments start
+        self.eta_lbl.setVisible(True)
+        self.eta_lbl.setText("Elapsed: 0s  •  Estimating remaining time...")
+        self._eta = EtaEstimator()
+        self._current_stage = "loading"
+        self._current_stage_msg = "Starting offline transcription..."
+        self._spinner_idx = 0
+        self._anim_timer.start()
+        self._tick_loading_animation()
         self._last_video_path = str(vpath)
+        self.busy_status_changed.emit(True, "Preparing...")
 
         self._worker = TranscriptionWorker(
             video_path=vpath,
@@ -539,7 +579,7 @@ class AddView(QWidget):
             translator=self.translator,
             parent=self,
         )
-        self._worker.progress.connect(self._on_progress)
+        self._worker.progress_update.connect(self.apply_progress_update)
         self._worker.finished_ok.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.cancelled.connect(self._on_cancelled)
@@ -548,16 +588,82 @@ class AddView(QWidget):
     def _cancel_generation(self) -> None:
         if self._worker:
             self._worker.request_cancel()
-            self.status_lbl.setText("Cancelling...")
+            self._current_stage_msg = "Cancelling..."
+            self._tick_loading_animation()
 
-    def _on_progress(self, frac: float, msg: str) -> None:
-        self.progress_bar.setValue(max(0, min(100, int(frac * 100))))
-        self.status_lbl.setText(msg)
-
-    def _on_finished(self, exported: list) -> None:
+    def _stop_loading_ui(self, *, keep_bar: bool = False) -> None:
+        self._anim_timer.stop()
         self.create_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
+        if not keep_bar:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.progress_bar.setVisible(False)
+            self.eta_lbl.setVisible(False)
+        self.busy_status_changed.emit(False, "")
+
+    def _tick_loading_animation(self) -> None:
+        glyph = self._spinner_frames[self._spinner_idx % len(self._spinner_frames)]
+        self._spinner_idx += 1
+        elapsed_str = format_duration_short(self._eta.elapsed_total) if self._eta else "0s"
+        self.status_lbl.setText(f"{glyph}  {self._current_stage_msg}  (Elapsed: {elapsed_str})")
+        if self.progress_bar.maximum() == 0:
+            self.eta_lbl.setText(f"Elapsed: {elapsed_str}  •  Waiting for first segments to estimate finish time...")
+
+    def apply_progress_update(self, update: ProgressUpdate) -> None:
+        """Apply a structured ProgressUpdate to the moving progress bar and live ETA readout."""
+        if self._eta is None:
+            self._eta = EtaEstimator()
+
+        if update.stage != self._current_stage:
+            self._current_stage = update.stage
+            if update.stage in ("transcribing", "translating"):
+                self._eta.reset_stage()
+
+        self._current_stage_msg = update.message
+        elapsed_str = format_duration_short(self._eta.elapsed_total)
+
+        if update.fraction is None:
+            self.progress_bar.setRange(0, 0)
+            self.eta_lbl.setVisible(True)
+            self.eta_lbl.setText(
+                f"Elapsed: {elapsed_str}  •  Working in background (safe to switch tabs or minimize)"
+            )
+            self.busy_status_changed.emit(True, f"{update.stage.capitalize()}...")
+        else:
+            if self.progress_bar.maximum() == 0:
+                self.progress_bar.setRange(0, 100)
+            pct = max(0, min(100, int(round(update.fraction * 100))))
+            self.progress_bar.setValue(pct)
+
+            snap = self._eta.update(update.processed, update.total)
+            parts = [f"Elapsed: {elapsed_str}"]
+            if snap.remaining_sec is not None:
+                parts.append(f"Est. remaining: ~{format_duration_short(snap.remaining_sec)}")
+            if snap.eta_clock:
+                parts.append(f"Est. finish: {snap.eta_clock}")
+            if update.stage == "transcribing" and snap.speed_x is not None:
+                parts.append(f"{snap.speed_x:.1f}x")
+            if update.stage == "transcribing" and update.total > 0:
+                parts.append(
+                    f"{format_media_clock(update.processed)} / {format_media_clock(update.total)}"
+                )
+            if update.cues_count > 0:
+                parts.append(f"{update.cues_count} cues")
+
+            self.eta_lbl.setVisible(True)
+            self.eta_lbl.setText("  •  ".join(parts))
+            self.busy_status_changed.emit(True, f"Generating {pct}%")
+
+        self._tick_loading_animation()
+
+    def _on_finished(self, exported: list) -> None:
+        self._stop_loading_ui(keep_bar=True)
+        self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
+        elapsed_str = format_duration_short(self._eta.elapsed_total) if self._eta else "0s"
+        self.status_lbl.setText(f"Completed in {elapsed_str}.")
+        self.eta_lbl.setVisible(False)
         self._last_exported = exported
 
         if self._mode == "editor" and self._custom_font_path and exported:
@@ -569,15 +675,13 @@ class AddView(QWidget):
         self.generation_completed.emit(exported, self._last_video_path)
 
     def _on_failed(self, err: str) -> None:
-        self.create_btn.setEnabled(True)
-        self.cancel_btn.setVisible(False)
+        self._stop_loading_ui(keep_bar=False)
         self.status_lbl.setText("")
+        self.generation_failed.emit(err)
         QMessageBox.critical(self, "Transcription Failed", err)
 
     def _on_cancelled(self) -> None:
-        self.create_btn.setEnabled(True)
-        self.cancel_btn.setVisible(False)
-        self.progress_bar.setVisible(False)
+        self._stop_loading_ui(keep_bar=False)
         self.status_lbl.setText("Cancelled.")
 
     def _open_last_in_vlc(self) -> None:
