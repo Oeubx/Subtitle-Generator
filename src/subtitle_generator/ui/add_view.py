@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -35,6 +36,7 @@ from subtitle_generator.core.progress import (
 from subtitle_generator.core.settings import AppSettings
 from subtitle_generator.core.srt_model import (
     STYLE_PRESETS,
+    SubtitleCue,
     SubtitleStyle,
     build_output_subtitle_path,
 )
@@ -74,6 +76,8 @@ class AddView(QWidget):
         self._eta: EtaEstimator | None = None
         self._current_stage: str = ""
         self._current_stage_msg: str = ""
+        self._live_expanded: bool = False
+        self._live_cue_count: int = 0
         self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
         self._spinner_idx: int = 0
         self._anim_timer = QTimer(self)
@@ -236,9 +240,36 @@ class AddView(QWidget):
         self.quality_combo.addItem("Balanced (Recommended)", "balanced")
         self.quality_combo.addItem("Best Accuracy", "best")
         self.quality_combo.setCurrentIndex(1)
+        self.quality_combo.currentIndexChanged.connect(self._on_quality_changed)
         q_row.addWidget(self.quality_combo)
+
+        q_row.addSpacing(16)
+        q_row.addWidget(QLabel("CPU Usage:"))
+        self.cpu_usage_combo = QComboBox()
+        self.cpu_usage_combo.addItem("Low (Quiet / Slow)", "low")
+        self.cpu_usage_combo.addItem("Medium (Recommended)", "medium")
+        self.cpu_usage_combo.addItem("High (Fast — Heavy Device Load)", "high")
+        self.cpu_usage_combo.setCurrentIndex(1)
+        self.cpu_usage_combo.setToolTip(
+            "Low: ~1,500–2,200 RPM typical fan speed (cool & quiet, slower)\n"
+            "Medium: ~2,200–3,200 RPM typical fan speed (recommended balance)\n"
+            "High: ~3,800–5,000+ RPM / 80–100% fan speed recommended (heavy CPU & thermal load)"
+        )
+        self.cpu_usage_combo.currentIndexChanged.connect(self._on_cpu_usage_changed)
+        q_row.addWidget(self.cpu_usage_combo)
         q_row.addStretch(1)
         s3_lay.addLayout(q_row)
+
+        self.cpu_warning_lbl = QLabel(
+            "⚠ High CPU Usage Warning: Runs sustained heavy multi-core load that may heavily "
+            "affect your device (high heat, thermal stress, and rapid battery drain). "
+            "Suggested cooling: set fans to ~3,800–5,000+ RPM (80–100% fan speed / Performance "
+            "cooling mode), keep vents clear on a hard flat surface, and stay plugged into AC power."
+        )
+        self.cpu_warning_lbl.setWordWrap(True)
+        self.cpu_warning_lbl.setProperty("role", "muted")
+        self.cpu_warning_lbl.setVisible(False)
+        s3_lay.addWidget(self.cpu_warning_lbl)
 
         # Video Editing quick options (hidden in Movie mode for zero clutter)
         self.editor_options_box = QWidget()
@@ -296,6 +327,48 @@ class AddView(QWidget):
         act_row.addStretch(1)
         s3_lay.addLayout(act_row)
         root.addWidget(step3)
+
+        # --- Collapsible Live Transcript Preview (Below Step 3, Initially Minimized, Fixed Height & Read-Only) ---
+        self.live_card = QFrame()
+        self.live_card.setProperty("card", True)
+        live_lay = QVBoxLayout(self.live_card)
+        live_lay.setContentsMargins(18, 12, 18, 12)
+        live_lay.setSpacing(8)
+
+        live_hdr = QHBoxLayout()
+        self.live_toggle_btn = QPushButton("▸ Live Transcript Preview")
+        self.live_toggle_btn.setProperty("compact", True)
+        self.live_toggle_btn.clicked.connect(self._toggle_live_preview_expanded)
+
+        self.live_count_lbl = QLabel("0 lines")
+        self.live_count_lbl.setProperty("role", "muted")
+
+        self.live_enable_cb = QCheckBox("Enable live view")
+        self.live_enable_cb.setChecked(True)
+        self.live_enable_cb.toggled.connect(self._on_live_enable_toggled)
+
+        live_hdr.addWidget(self.live_toggle_btn)
+        live_hdr.addWidget(self.live_count_lbl)
+        live_hdr.addStretch(1)
+        live_hdr.addWidget(self.live_enable_cb)
+        live_lay.addLayout(live_hdr)
+
+        self.live_preview_body = QWidget()
+        live_body_lay = QVBoxLayout(self.live_preview_body)
+        live_body_lay.setContentsMargins(0, 0, 0, 0)
+        live_body_lay.setSpacing(0)
+
+        self.live_text_edit = QPlainTextEdit()
+        self.live_text_edit.setReadOnly(True)
+        self.live_text_edit.setFixedHeight(170)
+        self.live_text_edit.setMaximumBlockCount(2_000)
+        self.live_text_edit.setPlaceholderText(
+            "Transcribed lines will appear here in real time while subtitles are being created..."
+        )
+        live_body_lay.addWidget(self.live_text_edit)
+        self.live_preview_body.setVisible(False)
+        live_lay.addWidget(self.live_preview_body)
+        root.addWidget(self.live_card)
 
         # --- Completion Card (Shown after generation succeeds) ---
         self.done_card = QFrame()
@@ -378,6 +451,17 @@ class AddView(QWidget):
             self.rb_multi_file.setChecked(True)
         else:
             self.rb_one_file.setChecked(True)
+
+        q_idx = self.quality_combo.findData(settings.default_quality)
+        if q_idx >= 0:
+            self.quality_combo.setCurrentIndex(q_idx)
+
+        cpu_idx = self.cpu_usage_combo.findData(settings.default_cpu_usage)
+        if cpu_idx >= 0:
+            self.cpu_usage_combo.setCurrentIndex(cpu_idx)
+        self._update_cpu_warning_visibility()
+
+        self.live_enable_cb.setChecked(bool(settings.live_transcript_enabled))
 
         # Populate quick video picker from configured Video Source Folder safely
         self.folder_videos_list.clear()
@@ -486,6 +570,51 @@ class AddView(QWidget):
         self.translate_box.setVisible(self.rb_translate.isChecked())
         self._update_filename_preview()
 
+    def _on_quality_changed(self) -> None:
+        if self._settings is not None:
+            self._settings.default_quality = str(self.quality_combo.currentData() or "balanced")
+
+    def _on_cpu_usage_changed(self) -> None:
+        mode = str(self.cpu_usage_combo.currentData() or "medium")
+        if self._settings is not None:
+            self._settings.default_cpu_usage = mode
+        self._update_cpu_warning_visibility()
+
+    def _update_cpu_warning_visibility(self) -> None:
+        mode = str(self.cpu_usage_combo.currentData() or "medium")
+        self.cpu_warning_lbl.setVisible(mode == "high")
+
+    def _toggle_live_preview_expanded(self) -> None:
+        self.set_live_preview_expanded(not self._live_expanded)
+
+    def set_live_preview_expanded(self, expanded: bool) -> None:
+        self._live_expanded = bool(expanded)
+        self.live_preview_body.setVisible(self._live_expanded)
+        arrow = "▾" if self._live_expanded else "▸"
+        self.live_toggle_btn.setText(f"{arrow} Live Transcript Preview")
+
+    def _on_live_enable_toggled(self, checked: bool) -> None:
+        if self._settings is not None:
+            self._settings.live_transcript_enabled = bool(checked)
+
+    def _on_live_cue(self, cue: SubtitleCue) -> None:
+        self._live_cue_count += 1
+        suffix = "line" if self._live_cue_count == 1 else "lines"
+        self.live_count_lbl.setText(f"{self._live_cue_count} {suffix}")
+        if not self.live_enable_cb.isChecked():
+            return
+        ts = format_media_clock(cue.start_ms / 1000.0)
+        single_line = " / ".join(
+            part.strip() for part in cue.plain_text.splitlines() if part.strip()
+        )
+        if not single_line:
+            return
+        scrollbar = self.live_text_edit.verticalScrollBar()
+        at_bottom = scrollbar.value() >= max(0, scrollbar.maximum() - 12)
+        self.live_text_edit.appendPlainText(f"[{ts}]  {single_line}")
+        if at_bottom:
+            scrollbar.setValue(scrollbar.maximum())
+
     def _selected_target_languages(self) -> list[tuple[str, str]]:
         if not self.rb_translate.isChecked():
             return []
@@ -551,12 +680,19 @@ class AddView(QWidget):
             language_mode=lang_mode,
             source_language=src_lang,
             quality=str(self.quality_combo.currentData() or "balanced"),
+            cpu_usage=str(self.cpu_usage_combo.currentData() or "medium"),
             subtitle_mode=self._mode,
             style=style,
         )
 
+        self.live_text_edit.clear()
+        self._live_cue_count = 0
+        self.live_count_lbl.setText("0 lines")
+
         self.done_card.setVisible(False)
         self.create_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setText("Cancel")
         self.cancel_btn.setVisible(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)  # Indeterminate moving pulse until segments start
@@ -582,20 +718,35 @@ class AddView(QWidget):
             parent=self,
         )
         self._worker.progress_update.connect(self.apply_progress_update)
+        self._worker.cue_received.connect(self._on_live_cue)
         self._worker.finished_ok.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.cancelled.connect(self._on_cancelled)
         self._worker.start()
 
     def _cancel_generation(self) -> None:
-        if self._worker:
-            self._worker.request_cancel()
-            self._current_stage_msg = "Cancelling..."
-            self._tick_loading_animation()
+        if not self._worker:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Cancel Subtitle Creation?",
+            "Are you sure you want to cancel?\nCurrent transcription progress will be lost.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText("Cancelling...")
+        self._worker.request_cancel()
+        self._current_stage_msg = "Cancelling..."
+        self._tick_loading_animation()
 
     def _stop_loading_ui(self, *, keep_bar: bool = False) -> None:
         self._anim_timer.stop()
         self.create_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setText("Cancel")
         self.cancel_btn.setVisible(False)
         if not keep_bar:
             self.progress_bar.setRange(0, 100)

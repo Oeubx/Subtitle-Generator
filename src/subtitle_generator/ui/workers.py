@@ -25,6 +25,7 @@ class TranscriptionWorker(QThread):
 
     progress = Signal(float, str)
     progress_update = Signal(object)  # ProgressUpdate
+    cue_received = Signal(object)  # SubtitleCue
     finished_ok = Signal(object)  # list[tuple[SubtitleDocument, Path]]
     failed = Signal(str)
     cancelled = Signal()
@@ -83,6 +84,7 @@ class TranscriptionWorker(QThread):
                 self.video_path,
                 self.options,
                 update_cb=on_transcribe_update,
+                cue_cb=self.cue_received.emit,
                 cancel_check=lambda: self._cancel_requested,
             )
 

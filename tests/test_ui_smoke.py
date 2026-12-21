@@ -215,3 +215,90 @@ def test_moving_progress_eta_close_blocker_and_background_toast(qtbot, tmp_path:
     icon_path = get_app_icon_path()
     assert icon_path is not None and icon_path.exists()
     assert win.windowIcon().isNull() is False
+
+
+def test_add_view_cpu_warning_live_transcript_preview_and_cancel_blocker(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from subtitle_generator.core.srt_model import SubtitleCue
+
+    store = SettingsStore(config_path=tmp_path / "settings.json")
+    win = MainWindow(
+        settings_store=store,
+        font_manager=FontManager(fonts_dir=tmp_path / "fonts"),
+        prompt_first_run=False,
+    )
+    qtbot.addWidget(win)
+    add_view = win.add_view
+
+    # 1. CPU Usage defaults to Medium with warning hidden; High reveals fan RPM & device-impact warning
+    assert add_view.cpu_usage_combo.currentData() == "medium"
+    assert add_view.cpu_warning_lbl.isHidden() is True
+
+    high_idx = add_view.cpu_usage_combo.findData("high")
+    add_view.cpu_usage_combo.setCurrentIndex(high_idx)
+    assert add_view.cpu_warning_lbl.isHidden() is False
+    assert "3,800–5,000+ RPM" in add_view.cpu_warning_lbl.text()
+    assert "may heavily affect your device" in add_view.cpu_warning_lbl.text()
+    assert win.settings.default_cpu_usage == "high"
+
+    low_idx = add_view.cpu_usage_combo.findData("low")
+    add_view.cpu_usage_combo.setCurrentIndex(low_idx)
+    assert add_view.cpu_warning_lbl.isHidden() is True
+    assert win.settings.default_cpu_usage == "low"
+
+    # 2. Collapsible Live Transcript Preview: starts minimized, fixed height, read-only, toggleable On/Off
+    assert add_view.live_preview_body.isHidden() is True
+    assert add_view.live_text_edit.isReadOnly() is True
+    assert add_view.live_text_edit.minimumHeight() == 170
+    assert add_view.live_text_edit.maximumHeight() == 170
+    assert add_view.live_enable_cb.isChecked() is True
+
+    add_view.live_toggle_btn.click()
+    assert add_view.live_preview_body.isHidden() is False
+    assert "▾" in add_view.live_toggle_btn.text()
+
+    add_view._on_live_cue(SubtitleCue(1, 65_000, 67_000, "Watch out!"))
+    assert "1 line" in add_view.live_count_lbl.text()
+    assert "[00:01:05]  Watch out!" in add_view.live_text_edit.toPlainText()
+
+    # Turning off live view stops text insertion while keeping count accurate
+    add_view.live_enable_cb.setChecked(False)
+    add_view._on_live_cue(SubtitleCue(2, 70_000, 72_000, "Hidden while disabled"))
+    assert "2 lines" in add_view.live_count_lbl.text()
+    assert "Hidden while disabled" not in add_view.live_text_edit.toPlainText()
+
+    # 3. Cancel confirmation guard blocks accidental click ('No') and proceeds on 'Yes'
+    class _DummyWorker:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        def request_cancel(self) -> None:
+            self.cancelled = True
+
+    dummy = _DummyWorker()
+    add_view._worker = dummy  # type: ignore[assignment]
+    add_view.cancel_btn.setVisible(True)
+    add_view.cancel_btn.setEnabled(True)
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a, **kw: QMessageBox.StandardButton.No,
+    )
+    add_view._cancel_generation()
+    assert dummy.cancelled is False
+    assert add_view.cancel_btn.isEnabled() is True
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a, **kw: QMessageBox.StandardButton.Yes,
+    )
+    add_view._cancel_generation()
+    assert dummy.cancelled is True
+    assert add_view.cancel_btn.isEnabled() is False
+    assert add_view.cancel_btn.text() == "Cancelling..."
+    add_view._worker = None
