@@ -305,25 +305,53 @@ def auto_fix_document(
             else:
                 cue.end_ms = max(cue.end_ms, target_end)
 
-    # 4. Resolve overlaps and enforce min_gap_ms cleanly
-    for i in range(len(cleaned_cues) - 1):
-        curr = cleaned_cues[i]
-        nxt = cleaned_cues[i + 1]
-        if nxt.start_ms <= curr.start_ms:
-            nxt.start_ms = curr.start_ms + cfg.min_duration_ms + cfg.min_gap_ms
-            if nxt.end_ms <= nxt.start_ms:
-                nxt.end_ms = nxt.start_ms + cfg.default_duration_ms
+    # 4. Resolve overlaps and enforce min_gap_ms without needlessly delaying subsequent cue starts
+    merged_cues: list[SubtitleCue] = []
+    for cue in cleaned_cues:
+        if not merged_cues:
+            merged_cues.append(cue)
+            continue
 
-        max_curr_end = nxt.start_ms - cfg.min_gap_ms
-        if curr.end_ms > max_curr_end:
-            if max_curr_end > curr.start_ms:
-                curr.end_ms = max_curr_end
-            else:
-                # Push next cue start forward minimally to preserve at least min_duration_ms
-                curr.end_ms = curr.start_ms + cfg.min_duration_ms
-                nxt.start_ms = curr.end_ms + cfg.min_gap_ms
-                if nxt.end_ms <= nxt.start_ms:
-                    nxt.end_ms = nxt.start_ms + cfg.min_duration_ms
+        curr = merged_cues[-1]
+        max_curr_end = cue.start_ms - cfg.min_gap_ms
+        if curr.end_ms <= max_curr_end:
+            merged_cues.append(cue)
+            continue
+
+        # Trim earlier cue first so `cue.start_ms` stays aligned with actual speech onset
+        if max_curr_end >= curr.start_ms + cfg.min_duration_ms:
+            curr.end_ms = max_curr_end
+            merged_cues.append(cue)
+            continue
+
+        # Simultaneous / near-simultaneous short lines: merge into two lines instead of delaying `cue`
+        combined_raw = f"{curr.plain_text.strip()} {cue.plain_text.strip()}".strip()
+        same_style = curr.style_override == cue.style_override
+        if same_style and len(combined_raw) <= cfg.max_line_chars * cfg.max_lines:
+            curr.text = wrap_subtitle_text(
+                f"{curr.text.strip()}\n{cue.text.strip()}",
+                max_line_chars=cfg.max_line_chars,
+                max_lines=cfg.max_lines,
+            )
+            curr.end_ms = min(
+                curr.start_ms + max_linger_duration_ms(curr.plain_text, cfg),
+                max(curr.end_ms, cue.end_ms, curr.start_ms + cfg.min_duration_ms),
+            )
+            if curr.confidence is not None and cue.confidence is not None:
+                curr.confidence = min(curr.confidence, cue.confidence)
+            continue
+
+        # Fallback when styles differ or combined text is too long to merge
+        if max_curr_end >= curr.start_ms + 250:
+            curr.end_ms = max_curr_end
+        else:
+            curr.end_ms = curr.start_ms + cfg.min_duration_ms
+            cue.start_ms = curr.end_ms + cfg.min_gap_ms
+            if cue.end_ms <= cue.start_ms:
+                cue.end_ms = cue.start_ms + cfg.min_duration_ms
+        merged_cues.append(cue)
+
+    cleaned_cues = merged_cues
 
     # 5. Renumber sequentially 1..N
     for idx, cue in enumerate(cleaned_cues, start=1):

@@ -132,6 +132,7 @@ class SubtitleCue:
     end_ms: int
     text: str
     style_override: SubtitleStyle | None = None
+    confidence: float | None = None  # In-app recognition confidence (0.0..1.0), never written to disk
 
     @property
     def duration_ms(self) -> int:

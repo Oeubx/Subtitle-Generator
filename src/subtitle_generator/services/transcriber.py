@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import Any, Callable, Sequence
@@ -10,14 +10,27 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from subtitle_generator.core.consistency import auto_fix_document, wrap_subtitle_text
+from subtitle_generator.core.glossary import (
+    ReplacementRule,
+    apply_replacements,
+    build_hotwords,
+    build_initial_prompt,
+    extract_title_hints,
+)
+from subtitle_generator.core.model_catalog import get_model_spec
 from subtitle_generator.core.progress import ProgressUpdate
 from subtitle_generator.core.settings import get_app_data_dir
 from subtitle_generator.core.srt_model import SubtitleCue, SubtitleDocument, SubtitleStyle
 from subtitle_generator.services.hardware import (
     HardwareProfile,
     detect_hardware,
+    resolve_compute_type_for_model,
     resolve_model_for_quality,
+    resolve_model_for_task,
 )
+from subtitle_generator.services.model_manager import ModelManager
+from subtitle_generator.services.model_validation import validate_model_for_device
+from subtitle_generator.services.system_probe import SystemInfo, probe_system
 
 LANGUAGE_NAMES: dict[str, str] = {
     "en": "English",
@@ -105,6 +118,10 @@ class TranscriptionOptions:
     vad_filter: bool = True
     boost_dialogue: bool = True
     word_timestamps: bool = True
+    recover_gaps: bool = True
+    refine_low_confidence: bool = False
+    glossary_terms: list[str] = field(default_factory=list)
+    replacement_rules: list[ReplacementRule] = field(default_factory=list)
     local_files_only: bool = False
     subtitle_mode: str = "movie"  # "movie" | "editor"
     style: SubtitleStyle | None = None
@@ -254,6 +271,60 @@ def _chunk_has_audible_speech_energy(audio: np.ndarray, sample_rate: int = 16_00
     blocks = audio[: n_blocks * sample_rate].reshape(n_blocks, sample_rate)
     block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
     return float(np.percentile(block_rms, 90)) > AUDIBLE_CHUNK_RMS_THRESHOLD
+
+
+def _voice_band_rms_per_sec(audio: np.ndarray, sample_rate: int = 16_000) -> np.ndarray:
+    """Compute 1-second RMS energy in the 300-3400 Hz speech band (pure NumPy, zero extra deps)."""
+    n_secs = audio.size // sample_rate
+    if n_secs <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    # Process per 1-second block so peak memory stays tiny even on 3-hour movies
+    blocks = audio[: n_secs * sample_rate].reshape(n_secs, sample_rate).astype(np.float32, copy=False)
+    freqs = np.fft.rfftfreq(sample_rate, d=1.0 / float(sample_rate))
+    voice_mask = (freqs >= 300.0) & (freqs <= 3_400.0)
+    spec = np.fft.rfft(blocks, axis=1)[:, voice_mask]
+    # Parseval band RMS (scaled by 2 / N^2 for one-sided rfft interior bins)
+    band_power = (2.0 * np.sum(np.abs(spec) ** 2, axis=1)) / float(sample_rate * sample_rate)
+    return np.sqrt(np.maximum(0.0, band_power)).astype(np.float32, copy=False)
+
+
+def _find_quiet_cut_sample(
+    audio: np.ndarray,
+    nominal_end: int,
+    *,
+    min_start: int,
+    sample_rate: int = 16_000,
+    search_sec: float = 20.0,
+) -> int:
+    """Choose the lowest-energy 0.5s frame near nominal_end so chunk boundaries avoid cutting mid-word."""
+    if nominal_end >= audio.size:
+        return audio.size
+    frame_len = max(256, sample_rate // 2)
+    radius = int(round(search_sec * sample_rate))
+    lo = max(min_start + frame_len * 2, nominal_end - radius)
+    hi = min(audio.size, nominal_end + radius)
+    if hi - lo < frame_len * 2:
+        return min(audio.size, nominal_end)
+
+    n_frames = (hi - lo) // frame_len
+    region = audio[lo : lo + n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(region * region, axis=1))
+    quietest_idx = int(np.argmin(rms))
+    return lo + (quietest_idx + 1) * frame_len
+
+
+def _read_container_title(video_path: Path) -> str | None:
+    """Safely inspect MKV/MP4 container metadata for an embedded movie title."""
+    try:
+        import av
+
+        with av.open(str(video_path)) as container:
+            meta = getattr(container, "metadata", None) or {}
+            title = str(meta.get("title") or meta.get("TITLE") or "").strip()
+            return title or None
+    except Exception:
+        return None
 
 
 def normalize_dialogue_audio(
@@ -582,17 +653,60 @@ def _join_word_tokens(words: Sequence[Any]) -> str:
     return re.sub(r"[ \t]+", " ", joined).strip()
 
 
+def _compute_cue_confidence(seg: Any, words: Sequence[Any] | None = None) -> float:
+    """Estimate recognition confidence (0.05..1.0) from word probabilities or segment avg_logprob."""
+    if words:
+        probs = [
+            float(p)
+            for w in words
+            if (p := getattr(w, "probability", None)) is not None
+        ]
+        if probs:
+            return float(np.clip(sum(probs) / len(probs), 0.05, 1.0))
+    raw_lp = getattr(seg, "avg_logprob", None)
+    if raw_lp is not None and float(raw_lp) != 0.0:
+        return float(np.clip(np.exp(float(raw_lp)), 0.05, 1.0))
+    return 0.90
+
+
+def _split_long_word_group(words: list[Any], max_span_ms: int) -> list[list[Any]]:
+    """Recursively split an overly long word group at its widest internal pause instead of truncating."""
+    if len(words) <= 1:
+        return [words]
+    span_ms = int(round((float(words[-1].end) - float(words[0].start)) * 1000))
+    text = _join_word_tokens(words)
+    allowed_ms = max(max_span_ms, _max_natural_cue_duration_ms(text))
+    if span_ms <= allowed_ms:
+        return [words]
+
+    # Pick widest internal word pause (preferring splits away from 1-word orphans when pauses tie)
+    best_split = len(words) // 2
+    best_score = -1e9
+    for idx in range(1, len(words)):
+        gap = float(words[idx].start) - float(words[idx - 1].end)
+        balance_bonus = 0.05 if (1 < idx < len(words) - 1) else 0.0
+        score = gap + balance_bonus
+        if score > best_score:
+            best_score = score
+            best_split = idx
+
+    left = _split_long_word_group(words[:best_split], max_span_ms)
+    right = _split_long_word_group(words[best_split:], max_span_ms)
+    return left + right
+
+
 def build_cues_from_segment(
     seg: Any,
     *,
     starting_index: int = 1,
     prev_end_ms: int = 0,
-    pause_split_sec: float = 0.65,
-    sentence_pause_sec: float = 0.28,
+    prev_cue: SubtitleCue | None = None,
+    pause_split_sec: float = 0.60,
+    sentence_pause_sec: float = 0.18,
     max_cue_chars: int = 84,
     min_gap_ms: int = 50,
 ) -> list[SubtitleCue]:
-    """Convert a Whisper Segment (with optional word_timestamps) into tight, non-lingering SubtitleCues."""
+    """Convert a Whisper Segment into tight, non-lingering SubtitleCues with authoritative start times."""
     raw_text = str(getattr(seg, "text", "")).strip()
     if _is_likely_hallucination(seg, raw_text):
         return []
@@ -607,8 +721,12 @@ def build_cues_from_segment(
         wrapped = wrap_subtitle_text(raw_text, max_line_chars=42, max_lines=2)
         if not wrapped:
             return []
+        raw_start_ms = max(0, int(round(float(seg.start) * 1000)))
+        if prev_cue is not None and prev_cue.end_ms > raw_start_ms - min_gap_ms:
+            prev_cue.end_ms = max(prev_cue.start_ms + 250, raw_start_ms - min_gap_ms)
+            prev_end_ms = prev_cue.end_ms
         min_start = (prev_end_ms + min_gap_ms) if prev_end_ms > 0 else 0
-        start_ms = max(min_start, int(round(float(seg.start) * 1000)))
+        start_ms = max(min_start, raw_start_ms)
         raw_end_ms = max(start_ms + 500, int(round(float(seg.end) * 1000)))
         end_ms = min(raw_end_ms, start_ms + _max_natural_cue_duration_ms(wrapped))
         return [
@@ -617,11 +735,12 @@ def build_cues_from_segment(
                 start_ms=start_ms,
                 end_ms=max(start_ms + 500, end_ms),
                 text=wrapped,
+                confidence=_compute_cue_confidence(seg, None),
             )
         ]
 
     # Partition words into natural movie subtitle phrases
-    groups: list[list[Any]] = []
+    raw_groups: list[list[Any]] = []
     current: list[Any] = []
     for word in words:
         if not current:
@@ -635,20 +754,27 @@ def build_cues_from_segment(
 
         split_on_pause = gap_sec >= pause_split_sec
         ended_sentence = current_text.endswith(_SENTENCE_END_CHARS)
-        split_on_sentence = ended_sentence and (gap_sec >= sentence_pause_sec or len(current_text) >= 36)
+        split_on_sentence = ended_sentence and (gap_sec >= sentence_pause_sec or len(current_text) >= 24)
         split_on_length = len(candidate_text) > max_cue_chars and len(current_text) >= 12
 
         if split_on_pause or split_on_sentence or split_on_length:
-            groups.append(current)
+            raw_groups.append(current)
             current = [word]
         else:
             current.append(word)
 
     if current:
-        groups.append(current)
+        raw_groups.append(current)
+
+    # Split any slow/drawn-out group at its widest internal pause rather than truncating end_ms
+    groups: list[list[Any]] = []
+    for grp in raw_groups:
+        groups.extend(_split_long_word_group(grp, max_span_ms=5_500))
 
     cues: list[SubtitleCue] = []
-    running_prev_end = prev_end_ms
+    running_prev_cue = prev_cue
+    running_prev_end = prev_cue.end_ms if prev_cue is not None else prev_end_ms
+
     for grp_idx, grp in enumerate(groups):
         grp_text = _join_word_tokens(grp)
         if not grp_text or not _SPEECH_CHAR_RE.search(grp_text):
@@ -657,20 +783,25 @@ def build_cues_from_segment(
         if not wrapped:
             continue
 
-        min_start = (running_prev_end + min_gap_ms) if running_prev_end > 0 else 0
-        # Slight 30ms acoustic lead-in before first word onset
+        # Authoritative start: 30ms lead-in before first word; trim previous cue's linger instead of delaying this cue
         word_start_ms = max(0, int(round(float(grp[0].start) * 1000)) - 30)
+        if running_prev_cue is not None and running_prev_cue.end_ms > word_start_ms - min_gap_ms:
+            running_prev_cue.end_ms = max(running_prev_cue.start_ms + 250, word_start_ms - min_gap_ms)
+            running_prev_end = running_prev_cue.end_ms
+
+        min_start = (running_prev_end + min_gap_ms) if running_prev_end > 0 else 0
         start_ms = max(min_start, word_start_ms)
 
-        # Comfortable 180ms reading linger after final word offset, capped by character length
-        word_end_ms = int(round(float(grp[-1].end) * 1000)) + 180
+        # Never chop end_ms before actual final word speech ends; only cap silent trailing padding
+        actual_word_end_ms = int(round(float(grp[-1].end) * 1000))
+        padded_end_ms = actual_word_end_ms + 180
         max_dur_ms = _max_natural_cue_duration_ms(wrapped)
-        end_ms = min(max(start_ms + 700, word_end_ms), start_ms + max_dur_ms)
+        end_ms = max(actual_word_end_ms + 40, min(max(start_ms + 650, padded_end_ms), start_ms + max_dur_ms))
 
         # Never overlap the next word group in the same segment
         if grp_idx + 1 < len(groups):
             next_group_start_ms = int(round(float(groups[grp_idx + 1][0].start) * 1000)) - 30
-            if next_group_start_ms - min_gap_ms > start_ms + 250:
+            if next_group_start_ms - min_gap_ms >= start_ms + 250:
                 end_ms = min(end_ms, next_group_start_ms - min_gap_ms)
 
         end_ms = max(start_ms + 250, end_ms)
@@ -679,9 +810,11 @@ def build_cues_from_segment(
             start_ms=start_ms,
             end_ms=end_ms,
             text=wrapped,
+            confidence=_compute_cue_confidence(seg, grp),
         )
         cues.append(cue)
-        running_prev_end = end_ms
+        running_prev_cue = cue
+        running_prev_end = cue.end_ms
 
     return cues
 
@@ -694,10 +827,12 @@ class TranscriptionService:
         model_factory: Callable[..., Any] | None = None,
         cache_dir: Path | None = None,
         audio_decoder: Callable[..., np.ndarray] | None = None,
+        system_probe_fn: Callable[[], SystemInfo] | None = None,
     ) -> None:
         self._model_factory = model_factory
         self._cache_dir = cache_dir or get_whisper_cache_dir()
         self._audio_decoder = audio_decoder
+        self._system_probe_fn = system_probe_fn
         self._loaded_key: tuple[str, str, str, int] | None = None
         self._loaded_model: Any | None = None
         self._active_profile: HardwareProfile | None = None
@@ -709,7 +844,20 @@ class TranscriptionService:
         *,
         local_files_only: bool = False,
     ) -> tuple[Any, HardwareProfile]:
-        key = (model_name, profile.device, profile.compute_type, profile.cpu_threads)
+        compute_type = resolve_compute_type_for_model(model_name, profile)
+        effective_profile = HardwareProfile(
+            device=profile.device,
+            compute_type=compute_type,
+            cpu_threads=profile.cpu_threads,
+            cuda_device_count=profile.cuda_device_count,
+            recommended_model=profile.recommended_model,
+        )
+        key = (
+            model_name,
+            effective_profile.device,
+            effective_profile.compute_type,
+            effective_profile.cpu_threads,
+        )
         if self._loaded_key == key and self._loaded_model is not None and self._active_profile is not None:
             return self._loaded_model, self._active_profile
 
@@ -720,25 +868,31 @@ class TranscriptionService:
             factory = WhisperModel
 
         self._cache_dir.mkdir(parents=True, exist_ok=True)
-        used_profile = profile
+        used_profile = effective_profile
         try:
             model = factory(
                 model_name,
-                device=profile.device,
-                compute_type=profile.compute_type,
-                cpu_threads=profile.cpu_threads,
+                device=effective_profile.device,
+                compute_type=effective_profile.compute_type,
+                cpu_threads=effective_profile.cpu_threads,
                 download_root=str(self._cache_dir),
                 local_files_only=local_files_only,
             )
-        except Exception:
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            is_oom = isinstance(exc, MemoryError) or any(
+                tok in err_msg for tok in ("out of memory", "bad_alloc", "failed to allocate")
+            )
+            if is_oom:
+                raise
             # Safe automatic fallback to CPU int8 if CUDA runtime fails on target PC
-            if profile.device == "cuda":
+            if effective_profile.device == "cuda" and not get_model_spec(model_name).gpu_only:
                 used_profile = HardwareProfile(
                     device="cpu",
                     compute_type="int8",
-                    cpu_threads=profile.cpu_threads,
+                    cpu_threads=effective_profile.cpu_threads,
                     cuda_device_count=0,
-                    recommended_model=profile.recommended_model,
+                    recommended_model=effective_profile.recommended_model,
                 )
                 model = factory(
                     model_name,
@@ -782,40 +936,24 @@ class TranscriptionService:
             preferred_device=opts.preferred_device,
             cpu_usage=opts.cpu_usage,
         )
-        model_name = opts.model_name or resolve_model_for_quality(opts.quality, profile)
-
-        cached = is_model_cached(model_name, self._cache_dir)
-        load_stage = "loading" if cached else "downloading"
-        load_msg = (
-            f"Loading cached offline model ({model_name}) on {profile.display_label}..."
-            if cached
-            else f"Downloading offline model ({model_name}, one-time setup)..."
-        )
-        if update_cb:
-            update_cb(ProgressUpdate(stage=load_stage, fraction=None, message=load_msg))
-        if progress_cb:
-            progress_cb(0.02, load_msg)
-
-        model, used_profile = self._get_model(
-            model_name, profile, local_files_only=opts.local_files_only
-        )
-
-        if cancel_check and cancel_check():
-            raise TranscriptionCancelledError("Transcription cancelled by user.")
+        requested_model = opts.model_name or resolve_model_for_quality(opts.quality, profile)
+        model_mgr = ModelManager(cache_dir=self._cache_dir)
 
         decode_msg = f"Decoding audio track ({vpath.name})..."
         if update_cb:
             update_cb(ProgressUpdate(stage="decoding", fraction=None, message=decode_msg))
         if progress_cb:
-            progress_cb(0.08, decode_msg)
+            progress_cb(0.04, decode_msg)
 
         # Decode audio ourselves via PyAV (avoids faster-whisper's removed 'metadata_errors' kwarg on PyAV 19+)
+        container_title: str | None = None
         if self._audio_decoder is not None:
             audio_input: Any = self._audio_decoder(vpath, cancel_check=cancel_check)
         elif self._model_factory is not None:
             # Mocked unit-test model: pass path directly if no custom decoder provided
             audio_input = str(vpath)
         else:
+            container_title = _read_container_title(vpath)
             audio_input = decode_audio_file(
                 vpath,
                 source_language=opts.source_language,
@@ -823,9 +961,91 @@ class TranscriptionService:
                 cancel_check=cancel_check,
             )
 
+        if cancel_check and cancel_check():
+            raise TranscriptionCancelledError("Transcription cancelled by user.")
+
         audio_duration = (
             len(audio_input) / 16_000.0 if isinstance(audio_input, np.ndarray) else 0.0
         )
+
+        # Build glossary hotwords & initial_prompt from user terms + movie filename/title hints
+        title_hints = extract_title_hints(vpath, container_title=container_title)
+        hotwords_str = build_hotwords(opts.glossary_terms, title_hints)
+        prompt_str = build_initial_prompt(opts.glossary_terms, title_hints)
+
+        # Pre-flight validation & Enhanced-tier safety gate (never silently downloads large Enhanced models)
+        spec = get_model_spec(requested_model)
+        sys_info = (
+            self._system_probe_fn()
+            if self._system_probe_fn is not None
+            else probe_system(self._cache_dir)
+        )
+        model_name = requested_model
+        local_only = opts.local_files_only
+
+        if spec.tier == "enhanced":
+            local_only = True
+            installed_flag = model_mgr.is_installed(model_name)
+            # Enforce local installation check on real runs (and when tests configure cache/probe explicitly)
+            if not installed_flag and (self._model_factory is None or self._system_probe_fn is not None):
+                model_name = "small"
+                local_only = opts.local_files_only
+                fb_msg = (
+                    f"Enhanced model '{requested_model}' is not downloaded — using Balanced (small)..."
+                )
+                if update_cb:
+                    update_cb(ProgressUpdate(stage="loading", fraction=None, message=fb_msg))
+            else:
+                verdict = validate_model_for_device(
+                    spec, sys_info, profile, audio_seconds=audio_duration
+                )
+                if verdict.is_blocked:
+                    model_name = verdict.fallback_model
+                    local_only = opts.local_files_only
+                    fb_msg = (
+                        f"Device check blocked '{requested_model}' ({verdict.summary}) — "
+                        f"falling back to {model_name}..."
+                    )
+                    if update_cb:
+                        update_cb(ProgressUpdate(stage="loading", fraction=None, message=fb_msg))
+                elif verdict.enforce_cpu_cap and opts.cpu_usage == "high":
+                    # Cap CPU threads to <= 50% cores so Enhanced CPU runs never overheat laptops
+                    profile = detect_hardware(
+                        preferred_device=opts.preferred_device,
+                        cpu_usage="medium",
+                    )
+
+        cached = is_model_cached(model_name, self._cache_dir)
+        load_stage = "loading" if (cached or local_only) else "downloading"
+        load_msg = (
+            f"Loading cached offline model ({model_name}) on {profile.display_label}..."
+            if (cached or local_only)
+            else f"Downloading offline model ({model_name}, one-time setup)..."
+        )
+        if update_cb:
+            update_cb(ProgressUpdate(stage=load_stage, fraction=None, message=load_msg))
+        if progress_cb:
+            progress_cb(0.08, load_msg)
+
+        try:
+            model, used_profile = self._get_model(
+                model_name, profile, local_files_only=local_only
+            )
+        except Exception as exc:
+            err_l = str(exc).lower()
+            is_oom = isinstance(exc, MemoryError) or any(
+                t in err_l for t in ("out of memory", "bad_alloc", "failed to allocate")
+            )
+            if model_name != "small" and (is_oom or get_model_spec(model_name).tier == "enhanced"):
+                model_name = "small"
+                oom_msg = "Memory limit reached loading Enhanced model — switching safely to Balanced (small)..."
+                if update_cb:
+                    update_cb(ProgressUpdate(stage="loading", fraction=None, message=oom_msg))
+                model, used_profile = self._get_model(
+                    model_name, profile, local_files_only=opts.local_files_only
+                )
+            else:
+                raise
 
         # English mode uses speech-to-English translation for foreign audio, or native English ASR when spoken audio is English
         default_task = "translate" if opts.language_mode == "english" else "transcribe"
@@ -908,7 +1128,15 @@ class TranscriptionService:
             lang_to_run: str | None,
             beam_size: int,
             use_vad: bool,
+            no_speech_thresh: float = 0.85,
+            log_prob_thresh: float = -1.5,
         ):
+            extra_kwargs: dict[str, Any] = {}
+            if hotwords_str:
+                extra_kwargs["hotwords"] = hotwords_str
+            if prompt_str:
+                extra_kwargs["initial_prompt"] = prompt_str
+
             return active_model.transcribe(
                 window_audio,
                 task=task_to_run,
@@ -920,33 +1148,295 @@ class TranscriptionService:
                 vad_parameters=MOVIE_VAD_PARAMETERS if use_vad else None,
                 word_timestamps=opts.word_timestamps,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.85,
-                log_prob_threshold=-1.5,
+                no_speech_threshold=no_speech_thresh,
+                log_prob_threshold=log_prob_thresh,
                 repetition_penalty=1.05,
                 hallucination_silence_threshold=None,
                 language_detection_segments=4,
+                **extra_kwargs,
             )
 
-        def _run_inference(active_model: Any, active_profile: HardwareProfile) -> tuple[list[SubtitleCue], float, str]:
+        def _recover_voice_gaps(
+            active_model: Any,
+            existing_cues: list[SubtitleCue],
+            *,
+            task_to_run: str,
+            lang_to_run: str | None,
+            beam_size: int,
+            total_dur: float,
+        ) -> list[SubtitleCue]:
+            """Re-visit >= 3s uncovered stretches that contain 300-3400 Hz voice-band energy."""
+            if (
+                not opts.recover_gaps
+                or not isinstance(audio_input, np.ndarray)
+                or audio_input.size < 16_000 * 4
+            ):
+                return existing_cues
+
+            sr = 16_000
+            band_rms = _voice_band_rms_per_sec(audio_input, sample_rate=sr)
+            if band_rms.size == 0:
+                return existing_cues
+
+            # Adaptive speech threshold calibrated against covered dialogue seconds
+            covered_mask = np.zeros(band_rms.size, dtype=bool)
+            for c in existing_cues:
+                s_idx = max(0, min(band_rms.size, c.start_ms // 1000))
+                e_idx = max(s_idx, min(band_rms.size, (c.end_ms + 999) // 1000))
+                covered_mask[s_idx:e_idx] = True
+
+            if np.any(covered_mask):
+                med_speech = float(np.median(band_rms[covered_mask]))
+                voice_thresh = max(0.012, med_speech * 0.35)
+            else:
+                voice_thresh = 0.015
+
+            total_ms = int(round((audio_input.size / float(sr)) * 1000))
+            sorted_cues = sorted(existing_cues, key=lambda c: (c.start_ms, c.end_ms))
+
+            # Candidate gaps >= 3,000 ms
+            raw_gaps: list[tuple[int, int]] = []
+            cursor_ms = 0
+            for c in sorted_cues:
+                if c.start_ms - cursor_ms >= 3_000:
+                    raw_gaps.append((cursor_ms, c.start_ms))
+                cursor_ms = max(cursor_ms, c.end_ms)
+            if total_ms - cursor_ms >= 3_000:
+                raw_gaps.append((cursor_ms, total_ms))
+
+            voice_gaps: list[tuple[float, int, int]] = []
+            for g_start_ms, g_end_ms in raw_gaps:
+                s_sec = max(0, min(band_rms.size - 1, g_start_ms // 1000))
+                e_sec = max(s_sec + 1, min(band_rms.size, (g_end_ms + 999) // 1000))
+                peak_band = float(np.max(band_rms[s_sec:e_sec]))
+                if peak_band >= voice_thresh:
+                    voice_gaps.append((peak_band, g_start_ms, g_end_ms))
+
+            if not voice_gaps:
+                return existing_cues
+
+            # Inspect top 14 highest-energy voice gaps to bound recovery runtime
+            voice_gaps.sort(key=lambda item: item[0], reverse=True)
+            selected_gaps = sorted(voice_gaps[:14], key=lambda item: item[1])
+
+            if update_cb:
+                update_cb(
+                    ProgressUpdate(
+                        stage="recovering",
+                        fraction=0.98,
+                        message=f"Checking {len(selected_gaps)} quiet dialogue gap(s)...",
+                        processed=total_dur,
+                        total=total_dur,
+                        cues_count=len(existing_cues),
+                    )
+                )
+
+            recovered: list[SubtitleCue] = []
+            for _, g_start_ms, g_end_ms in selected_gaps:
+                if cancel_check and cancel_check():
+                    raise TranscriptionCancelledError("Transcription cancelled by user.")
+
+                # Cap individual gap scan window to 45s around active speech seconds
+                pad_start_sec = max(0.0, (g_start_ms - 400) / 1000.0)
+                pad_end_sec = min(
+                    audio_input.size / float(sr),
+                    min((g_end_ms + 400) / 1000.0, pad_start_sec + 45.0),
+                )
+                s_samp = int(round(pad_start_sec * sr))
+                e_samp = int(round(pad_end_sec * sr))
+                if e_samp - s_samp < sr // 2:
+                    continue
+
+                gap_slice = normalize_dialogue_audio(
+                    audio_input[s_samp:e_samp],
+                    sample_rate=sr,
+                    boost_dialogue=True,
+                )
+                segs, _ = _transcribe_window(
+                    active_model,
+                    gap_slice,
+                    task_to_run=task_to_run,
+                    lang_to_run=lang_to_run,
+                    beam_size=beam_size,
+                    use_vad=False,
+                    no_speech_thresh=0.92,
+                    log_prob_thresh=-1.3,
+                )
+
+                min_allowed_ms = g_start_ms + 50
+                max_allowed_ms = g_end_ms - 50
+                local_cues: list[SubtitleCue] = []
+                for seg in segs:
+                    avg_lp = getattr(seg, "avg_logprob", None)
+                    if avg_lp is not None and float(avg_lp) != 0.0 and float(avg_lp) < -1.3:
+                        continue
+                    shifted = _offset_segment(seg, pad_start_sec)
+                    prev_c = local_cues[-1] if local_cues else None
+                    built = build_cues_from_segment(
+                        shifted,
+                        starting_index=1,
+                        prev_end_ms=prev_c.end_ms if prev_c else min_allowed_ms - 50,
+                        prev_cue=prev_c,
+                    )
+                    for c in built:
+                        c.start_ms = max(min_allowed_ms, c.start_ms)
+                        c.end_ms = min(max_allowed_ms, c.end_ms)
+                        if c.end_ms - c.start_ms >= 250:
+                            local_cues.append(c)
+                            if cue_cb:
+                                cue_cb(c)
+                recovered.extend(local_cues)
+
+            if not recovered:
+                return existing_cues
+
+            merged = sorted([*existing_cues, *recovered], key=lambda c: (c.start_ms, c.end_ms))
+            for idx, c in enumerate(merged, start=1):
+                c.index = idx
+            return merged
+
+        def _refine_uncertain_cues(
+            primary_model: Any,
+            active_profile: HardwareProfile,
+            cues_list: list[SubtitleCue],
+            *,
+            task_to_run: str,
+            lang_to_run: str | None,
+        ) -> list[SubtitleCue]:
+            """Optionally re-check low-confidence cues (< 0.55) when an Enhanced model is installed & valid."""
+            if (
+                not opts.refine_low_confidence
+                or not isinstance(audio_input, np.ndarray)
+                or not cues_list
+            ):
+                return cues_list
+
+            uncertain_indices = [
+                idx
+                for idx, c in enumerate(cues_list)
+                if c.confidence is not None and c.confidence < 0.55
+            ]
+            if not uncertain_indices:
+                return cues_list
+
+            # Select best installed & validated Enhanced model (or primary_model in mocked tests)
+            installed_set = model_mgr.installed_models()
+            refine_model = None
+            candidates = ("large-v3", "large-v3-turbo", "medium") if active_profile.device == "cuda" else ("large-v3-turbo", "medium")
+            for cand in candidates:
+                cand_spec = get_model_spec(cand)
+                if task_to_run == "translate" and not cand_spec.supports_translate:
+                    continue
+                if cand in installed_set or self._model_factory is not None:
+                    v_check = validate_model_for_device(cand_spec, sys_info, active_profile)
+                    if not v_check.is_blocked:
+                        try:
+                            refine_model, _ = self._get_model(
+                                cand, active_profile, local_files_only=True
+                            )
+                            break
+                        except Exception:
+                            continue
+
+            if refine_model is None:
+                return cues_list
+
+            sr = 16_000
+            if update_cb:
+                update_cb(
+                    ProgressUpdate(
+                        stage="refining",
+                        fraction=0.99,
+                        message=f"Double-checking {min(35, len(uncertain_indices))} uncertain line(s)...",
+                        processed=audio_duration,
+                        total=audio_duration,
+                        cues_count=len(cues_list),
+                    )
+                )
+
+            for pos in uncertain_indices[:35]:
+                if cancel_check and cancel_check():
+                    raise TranscriptionCancelledError("Transcription cancelled by user.")
+                target_cue = cues_list[pos]
+                s_sec = max(0.0, (target_cue.start_ms - 250) / 1000.0)
+                e_sec = min(audio_input.size / float(sr), (target_cue.end_ms + 250) / 1000.0)
+                s_idx, e_idx = int(round(s_sec * sr)), int(round(e_sec * sr))
+                if e_idx - s_idx < sr // 4:
+                    continue
+                clip = normalize_dialogue_audio(audio_input[s_idx:e_idx], sample_rate=sr, boost_dialogue=True)
+                segs, _ = _transcribe_window(
+                    refine_model,
+                    clip,
+                    task_to_run=task_to_run,
+                    lang_to_run=lang_to_run,
+                    beam_size=6,
+                    use_vad=False,
+                )
+                seg_list = list(segs)
+                if not seg_list:
+                    continue
+                new_text = " ".join(
+                    str(getattr(s, "text", "")).strip() for s in seg_list if str(getattr(s, "text", "")).strip()
+                ).strip()
+                if not new_text or _is_likely_hallucination(seg_list[0], new_text):
+                    continue
+                new_conf = sum(_compute_cue_confidence(s, getattr(s, "words", None)) for s in seg_list) / len(seg_list)
+                if new_conf > (target_cue.confidence or 0.0):
+                    target_cue.text = wrap_subtitle_text(new_text, max_line_chars=42, max_lines=2)
+                    target_cue.confidence = new_conf
+
+            return cues_list
+
+        def _run_inference(
+            active_model: Any,
+            active_profile: HardwareProfile,
+            active_model_name: str,
+        ) -> tuple[list[SubtitleCue], float, str, str]:
             task_to_run, lang_to_run = _resolve_task_and_language(active_model)
+            installed_set = model_mgr.installed_models()
+            resolved_task_model = resolve_model_for_task(
+                active_model_name,
+                task_to_run,
+                active_profile,
+                installed_models=installed_set,
+            )
+            if resolved_task_model != active_model_name:
+                sub_spec = get_model_spec(resolved_task_model)
+                active_model, active_profile = self._get_model(
+                    resolved_task_model,
+                    active_profile,
+                    local_files_only=(sub_spec.tier == "enhanced" or opts.local_files_only),
+                )
+                active_model_name = resolved_task_model
+
             beam_size = 2 if opts.quality == "fast" else 5
 
             is_array = isinstance(audio_input, np.ndarray)
             sr = 16_000
             chunk_samples = int(CHUNK_DURATION_SEC * sr)
             overlap_samples = int(CHUNK_OVERLAP_SEC * sr)
-            step_samples = max(sr, chunk_samples - overlap_samples)
 
-            # Build (chunk_start_sec, window_audio) slices — 10-minute chunks for long movies (2.5h, 3h, 4h+)
+            # Build silence-aware (chunk_start_sec, window_audio) slices for long movies (2.5h, 3h, 4h+)
             windows: list[tuple[float, Any]] = []
             if is_array and audio_input.size > chunk_samples:
+                search_sec = min(20.0, CHUNK_DURATION_SEC * 0.15)
                 pos = 0
                 while pos < audio_input.size:
-                    end_pos = min(audio_input.size, pos + chunk_samples)
+                    nominal_end = pos + chunk_samples
+                    if nominal_end >= audio_input.size:
+                        end_pos = audio_input.size
+                    else:
+                        end_pos = _find_quiet_cut_sample(
+                            audio_input,
+                            nominal_end,
+                            min_start=pos,
+                            sample_rate=sr,
+                            search_sec=search_sec,
+                        )
                     windows.append((pos / float(sr), audio_input[pos:end_pos]))
                     if end_pos >= audio_input.size:
                         break
-                    pos += step_samples
+                    pos = max(pos + sr, end_pos - overlap_samples)
             else:
                 windows.append((0.0, audio_input))
 
@@ -954,10 +1444,20 @@ class TranscriptionService:
             det_code = lang_to_run or "en"
             out_cues: list[SubtitleCue] = []
             num_windows = len(windows)
+            tail_guard_sec = min(1.5, CHUNK_OVERLAP_SEC * 0.30)
+            verified_frontier_ms = 0
 
             for win_idx, (chunk_start_sec, raw_win) in enumerate(windows):
                 if cancel_check and cancel_check():
                     raise TranscriptionCancelledError("Transcription cancelled by user.")
+
+                is_last_window = win_idx == num_windows - 1
+                win_dur_sec = (
+                    (raw_win.size / float(sr))
+                    if isinstance(raw_win, np.ndarray)
+                    else CHUNK_DURATION_SEC
+                )
+                win_end_sec = chunk_start_sec + win_dur_sec
 
                 if isinstance(raw_win, np.ndarray) and num_windows > 1:
                     win_audio: Any = normalize_dialogue_audio(
@@ -966,14 +1466,15 @@ class TranscriptionService:
                 else:
                     win_audio = raw_win
 
-                overlap_cutoff_ms = (
-                    int(round((chunk_start_sec + CHUNK_OVERLAP_SEC * 0.5) * 1000))
-                    if win_idx > 0
-                    else 0
+                cutoff_ms = verified_frontier_ms if win_idx > 0 else 0
+                next_frontier_ms = (
+                    int(round(win_end_sec * 1000))
+                    if is_last_window
+                    else int(round((win_end_sec - tail_guard_sec) * 1000))
                 )
 
                 def _consume_window(use_vad_flag: bool) -> int:
-                    nonlocal total_dur, det_code
+                    nonlocal total_dur, det_code, next_frontier_ms
                     segments, info = _transcribe_window(
                         active_model,
                         win_audio,
@@ -992,20 +1493,38 @@ class TranscriptionService:
                     for seg in segments:
                         if cancel_check and cancel_check():
                             raise TranscriptionCancelledError("Transcription cancelled by user.")
-                        shifted = _offset_segment(seg, chunk_start_sec)
-                        # Deduplicate overlap boundary echoes using raw acoustic midpoint before min-duration padding
-                        raw_mid_ms = int(round(((float(shifted.start) + float(shifted.end)) * 0.5) * 1000))
-                        if win_idx > 0 and raw_mid_ms < overlap_cutoff_ms:
+
+                        local_start = float(seg.start)
+                        local_end = float(seg.end)
+                        # Drop truncated boundary-tail segments from non-final windows so the next
+                        # overlapping window re-transcribes the complete sentence intact
+                        if (
+                            not is_last_window
+                            and local_end >= win_dur_sec - tail_guard_sec
+                            and local_start > max(0.0, win_dur_sec - CHUNK_OVERLAP_SEC + 0.15)
+                        ):
+                            cand_frontier = int(round((chunk_start_sec + local_start) * 1000)) - 20
+                            next_frontier_ms = min(next_frontier_ms, max(cutoff_ms, cand_frontier))
                             continue
-                        prev_end = out_cues[-1].end_ms if out_cues else 0
+
+                        shifted = _offset_segment(seg, chunk_start_sec)
+                        raw_mid_ms = int(round(((float(shifted.start) + float(shifted.end)) * 0.5) * 1000))
+                        if win_idx > 0 and raw_mid_ms < cutoff_ms:
+                            continue
+
+                        prev_cue = out_cues[-1] if out_cues else None
+                        prev_end = prev_cue.end_ms if prev_cue else 0
                         seg_cues = build_cues_from_segment(
                             shifted,
                             starting_index=len(out_cues) + 1,
                             prev_end_ms=prev_end,
+                            prev_cue=prev_cue,
                         )
                         if not seg_cues:
                             continue
                         for cue in seg_cues:
+                            if opts.replacement_rules:
+                                cue.text, _ = apply_replacements(cue.text, opts.replacement_rules)
                             cue.index = len(out_cues) + 1
                             out_cues.append(cue)
                             added_in_window += 1
@@ -1016,7 +1535,7 @@ class TranscriptionService:
                                 total_dur,
                                 max(float(shifted.end), out_cues[-1].end_ms / 1000.0 if out_cues else 0.0),
                             )
-                            frac = min(0.99, seg_end / total_dur)
+                            frac = min(0.97, seg_end / total_dur)
                             msg = f"Transcribing on {active_profile.display_label}..."
                             if update_cb:
                                 update_cb(
@@ -1031,7 +1550,7 @@ class TranscriptionService:
                                 )
                             if progress_cb:
                                 progress_cb(
-                                    min(0.98, 0.10 + 0.88 * frac),
+                                    min(0.97, 0.10 + 0.87 * frac),
                                     f"Transcribing... ({len(out_cues)} cues)",
                                 )
                     return added_in_window
@@ -1047,10 +1566,12 @@ class TranscriptionService:
                 ):
                     _consume_window(False)
 
+                verified_frontier_ms = max(verified_frontier_ms, next_frontier_ms)
+
                 # Keep progress moving even across quiet/instrumental chunks
                 if total_dur > 0 and isinstance(raw_win, np.ndarray):
                     chunk_end_sec = min(total_dur, chunk_start_sec + raw_win.size / float(sr))
-                    frac = min(0.99, chunk_end_sec / total_dur)
+                    frac = min(0.97, chunk_end_sec / total_dur)
                     if update_cb:
                         update_cb(
                             ProgressUpdate(
@@ -1063,14 +1584,52 @@ class TranscriptionService:
                             )
                         )
 
-            return out_cues, total_dur, det_code
+            out_cues = _recover_voice_gaps(
+                active_model,
+                out_cues,
+                task_to_run=task_to_run,
+                lang_to_run=lang_to_run,
+                beam_size=beam_size,
+                total_dur=total_dur,
+            )
+            out_cues = _refine_uncertain_cues(
+                active_model,
+                active_profile,
+                out_cues,
+                task_to_run=task_to_run,
+                lang_to_run=lang_to_run,
+            )
+            if opts.replacement_rules:
+                for c in out_cues:
+                    c.text, _ = apply_replacements(c.text, opts.replacement_rules)
+
+            return out_cues, total_dur, det_code, active_model_name
 
         try:
-            cues, total_duration, detected_code = _run_inference(model, used_profile)
-        except RuntimeError as exc:
+            cues, total_duration, detected_code, model_name = _run_inference(
+                model, used_profile, model_name
+            )
+        except Exception as exc:
             err_lower = str(exc).lower()
-            is_cuda_err = any(tok in err_lower for tok in ("cublas", "cudnn", "cuda", "curand"))
-            if used_profile.device == "cuda" and is_cuda_err:
+            is_oom = isinstance(exc, MemoryError) or any(
+                tok in err_lower for tok in ("out of memory", "bad_alloc", "failed to allocate")
+            )
+            is_cuda_err = isinstance(exc, RuntimeError) and any(
+                tok in err_lower for tok in ("cublas", "cudnn", "cuda", "curand")
+            )
+            if is_oom and model_name != "small":
+                model_name = "small"
+                oom_msg = "Out of memory during Enhanced run — retrying safely on Balanced (small)..."
+                if update_cb:
+                    update_cb(ProgressUpdate(stage="loading", fraction=None, message=oom_msg))
+                model, used_profile = self._get_model(
+                    model_name, profile, local_files_only=opts.local_files_only
+                )
+                cues, total_duration, detected_code, model_name = _run_inference(
+                    model, used_profile, model_name
+                )
+            elif used_profile.device == "cuda" and is_cuda_err:
+                cpu_model = "small" if get_model_spec(model_name).gpu_only else model_name
                 cpu_profile = HardwareProfile(
                     device="cpu",
                     compute_type="int8",
@@ -1084,9 +1643,16 @@ class TranscriptionService:
                 if progress_cb:
                     progress_cb(0.08, fallback_msg)
                 model, used_profile = self._get_model(
-                    model_name, cpu_profile, local_files_only=opts.local_files_only
+                    cpu_model,
+                    cpu_profile,
+                    local_files_only=(
+                        get_model_spec(cpu_model).tier == "enhanced" or opts.local_files_only
+                    ),
                 )
-                cues, total_duration, detected_code = _run_inference(model, used_profile)
+                model_name = cpu_model
+                cues, total_duration, detected_code, model_name = _run_inference(
+                    model, used_profile, model_name
+                )
             else:
                 raise
 
@@ -1161,12 +1727,25 @@ class TranscriptionService:
                     task = "transcribe"
             except Exception:
                 pass
+        title_hints = extract_title_hints(vpath)
+        hotwords_str = build_hotwords(opts.glossary_terms, title_hints)
+        prompt_str = build_initial_prompt(opts.glossary_terms, title_hints)
+        extra_kwargs: dict[str, Any] = {}
+        if hotwords_str:
+            extra_kwargs["hotwords"] = hotwords_str
+        if prompt_str:
+            extra_kwargs["initial_prompt"] = prompt_str
+
         segments, _ = model.transcribe(
             audio_array,
             task=task,
             language=opts.source_language or None,
             vad_filter=False,
             condition_on_previous_text=False,
+            **extra_kwargs,
         )
         pieces = [str(getattr(seg, "text", "")).strip() for seg in segments]
-        return " ".join(p for p in pieces if p).strip()
+        joined = " ".join(p for p in pieces if p).strip()
+        if opts.replacement_rules and joined:
+            joined, _ = apply_replacements(joined, opts.replacement_rules)
+        return joined
