@@ -5,10 +5,9 @@ from __future__ import annotations
 import ctypes
 import sys
 
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
-from subtitle_generator.core.resources import get_app_icon_path
+from subtitle_generator.core.resources import build_app_qicon
 from subtitle_generator.ui.main_window import MainWindow
 
 
@@ -30,9 +29,9 @@ def main() -> int:
     app.setApplicationName("Subtitle Generator")
     app.setStyle("Fusion")
 
-    icon_path = get_app_icon_path()
-    if icon_path is not None:
-        app.setWindowIcon(QIcon(str(icon_path)))
+    app_icon = build_app_qicon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     window = MainWindow()
     window.show()
