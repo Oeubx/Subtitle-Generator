@@ -236,6 +236,29 @@ def test_moving_progress_eta_close_blocker_and_background_toast(qtbot, tmp_path:
     assert len(qicon.availableSizes()) >= len(ICON_SIZES)
     assert win.windowIcon().isNull() is False
 
+    # 5. EditView Find & Replace + Remember rule + Next Uncertain (Alt+U)
+    from subtitle_generator.core.glossary import ReplacementRule
+    from subtitle_generator.core.srt_model import SubtitleCue, SubtitleDocument
+
+    doc = SubtitleDocument(
+        cues=[
+            SubtitleCue(1, 1_000, 2_500, "We are adventures.", confidence=0.90),
+            SubtitleCue(2, 3_000, 4_500, "Low conf line", confidence=0.40),
+        ]
+    )
+    win.edit_view.set_document(doc)
+    hits = win.edit_view.apply_find_replace(
+        ReplacementRule(find="adventures", replace="Avengers"),
+        remember=True,
+    )
+    assert hits == 1
+    assert win.edit_view.document.cues[0].text == "We are Avengers."
+    assert len(win.settings.replacement_rules) == 1
+
+    win.edit_view.select_cue(0)
+    win.edit_view.jump_to_next_uncertain()
+    assert win.edit_view._selected_pos == 1
+
 
 def test_add_view_cpu_warning_live_transcript_preview_and_cancel_blocker(
     qtbot, tmp_path: Path, monkeypatch
