@@ -161,6 +161,7 @@ class MainWindow(QMainWindow):
         self.add_view.open_pack_manager_requested.connect(self.open_pack_manager)
 
         self.edit_view.document_saved.connect(self._on_document_saved)
+        self.edit_view.replacement_rule_added.connect(self._on_replacement_rule_added)
         self.edit_view.open_in_vlc_requested.connect(self.open_in_vlc)
 
         # Native OS tray icon for bottom-right background toast notifications
@@ -392,6 +393,15 @@ class MainWindow(QMainWindow):
         destroy_win32_icons(self._win32_icon_handles)
         self._win32_icon_handles = None
         event.accept()
+
+    def _on_replacement_rule_added(self, rule) -> None:
+        data = rule.to_dict()
+        existing = [
+            r for r in self.settings.replacement_rules if str(r.get("find", "")).lower() != rule.find.lower()
+        ]
+        existing.append(data)
+        self.settings.replacement_rules = existing
+        self.settings_store.save(self.settings)
 
     def _on_document_saved(self, doc, path: str) -> None:
         self.settings.add_recent(

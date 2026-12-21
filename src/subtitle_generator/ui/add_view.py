@@ -28,6 +28,12 @@ from PySide6.QtWidgets import (
 )
 
 from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.glossary import (
+    ReplacementRule,
+    extract_title_hints,
+    parse_glossary_input,
+)
+from subtitle_generator.core.model_catalog import get_model_spec
 from subtitle_generator.core.progress import (
     EtaEstimator,
     ProgressUpdate,
@@ -41,6 +47,10 @@ from subtitle_generator.core.srt_model import (
     SubtitleStyle,
     build_output_subtitle_path,
 )
+from subtitle_generator.services.hardware import detect_hardware, resolve_model_for_quality
+from subtitle_generator.services.model_manager import ModelManager
+from subtitle_generator.services.model_validation import validate_model_for_device
+from subtitle_generator.services.system_probe import probe_system
 from subtitle_generator.services.transcriber import LANGUAGE_NAMES, TranscriptionOptions
 from subtitle_generator.services.translator import OfflineTranslationService
 from subtitle_generator.ui.workers import TranscriptionWorker
@@ -237,10 +247,11 @@ class AddView(QWidget):
         q_row = QHBoxLayout()
         q_row.addWidget(QLabel("Speed / Accuracy:"))
         self.quality_combo = QComboBox()
-        self.quality_combo.addItem("Fast", "fast")
-        self.quality_combo.addItem("Balanced (Recommended)", "balanced")
-        self.quality_combo.addItem("Best Accuracy", "best")
-        self.quality_combo.addItem("Ultra / Noisy Movies (large-v3-turbo)", "ultra")
+        self.quality_combo.addItem("Fast (Basic)", "fast")
+        self.quality_combo.addItem("Balanced (Recommended — Basic)", "balanced")
+        self.quality_combo.addItem("Best Accuracy — Enhanced (medium)", "best")
+        self.quality_combo.addItem("Ultra — Enhanced (large-v3-turbo)", "ultra")
+        self.quality_combo.addItem("Maximum GPU — Enhanced (large-v3)", "max")
         self.quality_combo.setCurrentIndex(1)
         self.quality_combo.currentIndexChanged.connect(self._on_quality_changed)
         q_row.addWidget(self.quality_combo)
@@ -290,6 +301,30 @@ class AddView(QWidget):
         audio_opts_row.addWidget(self.disable_vad_cb)
         audio_opts_row.addStretch(1)
         s3_lay.addLayout(audio_opts_row)
+
+        # Glossary & Recovery options
+        gloss_row = QHBoxLayout()
+        gloss_row.addWidget(QLabel("Names / Glossary hints:"))
+        self.glossary_edit = QLineEdit()
+        self.glossary_edit.setPlaceholderText("Optional: e.g., Avengers, Thanos, Wakanda (auto-hints from filename)")
+        self.glossary_edit.editingFinished.connect(self._on_glossary_edited)
+        gloss_row.addWidget(self.glossary_edit, 1)
+        s3_lay.addLayout(gloss_row)
+
+        recovery_row = QHBoxLayout()
+        recovery_row.setSpacing(16)
+        self.recover_gaps_cb = QCheckBox("Recover missed quiet gaps")
+        self.recover_gaps_cb.setChecked(True)
+        self.recover_gaps_cb.setToolTip(
+            "Scans >= 3s uncovered gaps for voice-band energy and recovers missed dialogue."
+        )
+        self.refine_uncertain_cb = QCheckBox("Double-check uncertain lines (Enhanced model required)")
+        self.refine_uncertain_cb.setChecked(False)
+        self.refine_uncertain_cb.setEnabled(False)
+        recovery_row.addWidget(self.recover_gaps_cb)
+        recovery_row.addWidget(self.refine_uncertain_cb)
+        recovery_row.addStretch(1)
+        s3_lay.addLayout(recovery_row)
 
         # Video Editing quick options (hidden in Movie mode for zero clutter)
         self.editor_options_box = QWidget()
@@ -542,6 +577,9 @@ class AddView(QWidget):
                 item.setCheckState(Qt.CheckState.Unchecked)
                 self.target_lang_list.addItem(item)
 
+        if settings.glossary_terms and not self.glossary_edit.text().strip():
+            self.glossary_edit.setText(", ".join(settings.glossary_terms))
+        self._refresh_refine_availability()
         self._update_filename_preview()
 
     def set_video_path(self, path: str) -> None:
@@ -596,8 +634,85 @@ class AddView(QWidget):
         self._update_filename_preview()
 
     def _on_quality_changed(self) -> None:
+        quality = str(self.quality_combo.currentData() or "balanced")
+        profile = detect_hardware(cpu_usage=str(self.cpu_usage_combo.currentData() or "medium"))
+        model_name = resolve_model_for_quality(quality, profile)
+        spec = get_model_spec(model_name)
+
+        if spec.tier == "enhanced":
+            mgr = ModelManager()
+            sys_info = probe_system(mgr.cache_dir)
+            verdict = validate_model_for_device(spec, sys_info, profile)
+            if verdict.is_blocked:
+                QMessageBox.warning(
+                    self,
+                    "Model Locked on This Device",
+                    f"{spec.label} cannot run safely on this device:\n\n{verdict.summary}\n\n"
+                    "Reverting to Balanced (small).",
+                )
+                self._revert_quality_to_balanced()
+                return
+            if not mgr.is_installed(model_name):
+                box = QMessageBox(self)
+                box.setWindowTitle("Optional Enhanced Model Not Installed")
+                box.setIcon(QMessageBox.Icon.Information)
+                box.setText(f"{spec.label} (~{spec.download_mb} MB) is not downloaded yet.")
+                box.setInformativeText(
+                    "Basic models cover initial necessities automatically. "
+                    "You can optionally download Enhanced models from Offline Models & Language Packs."
+                )
+                open_btn = box.addButton("Open Models Manager", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("Use Balanced (small)", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                self._revert_quality_to_balanced()
+                if box.clickedButton() is open_btn:
+                    self.open_pack_manager_requested.emit()
+                return
+            if verdict.status == "warn":
+                QMessageBox.information(
+                    self,
+                    "CPU Enhanced Mode Notice",
+                    verdict.summary,
+                )
+
         if self._settings is not None:
-            self._settings.default_quality = str(self.quality_combo.currentData() or "balanced")
+            self._settings.default_quality = quality
+
+    def _revert_quality_to_balanced(self) -> None:
+        bal_idx = self.quality_combo.findData("balanced")
+        if bal_idx >= 0:
+            self.quality_combo.blockSignals(True)
+            self.quality_combo.setCurrentIndex(bal_idx)
+            self.quality_combo.blockSignals(False)
+        if self._settings is not None:
+            self._settings.default_quality = "balanced"
+
+    def _on_glossary_edited(self) -> None:
+        if self._settings is not None:
+            self._settings.glossary_terms = parse_glossary_input(self.glossary_edit.text())
+
+    def _refresh_refine_availability(self) -> None:
+        mgr = ModelManager()
+        installed = mgr.installed_models()
+        profile = detect_hardware(cpu_usage=str(self.cpu_usage_combo.currentData() or "medium"))
+        sys_info = probe_system(mgr.cache_dir)
+        has_valid_enhanced = False
+        for name in ("medium", "large-v3-turbo", "large-v3"):
+            if name in installed:
+                v = validate_model_for_device(get_model_spec(name), sys_info, profile)
+                if not v.is_blocked:
+                    has_valid_enhanced = True
+                    break
+        self.refine_uncertain_cb.setEnabled(has_valid_enhanced)
+        if not has_valid_enhanced:
+            self.refine_uncertain_cb.setChecked(False)
+            self.refine_uncertain_cb.setToolTip(
+                "Requires an installed & device-validated Enhanced model (medium / large-v3-turbo / large-v3)."
+            )
+        else:
+            self.refine_uncertain_cb.setToolTip(
+                "Re-runs low-confidence lines on your installed Enhanced model."
+            )
 
     def _on_cpu_usage_changed(self) -> None:
         mode = str(self.cpu_usage_combo.currentData() or "medium")
@@ -695,6 +810,10 @@ class AddView(QWidget):
             names.append(build_output_subtitle_path(out_dir, vpath, base_lang, self._mode).name)
 
         self.preview_lbl.setText("Output preview: " + ", ".join(names))
+        if raw_video != "movie.mkv" and not self.glossary_edit.text().strip():
+            hints = extract_title_hints(vpath)
+            if hints:
+                self.glossary_edit.setPlaceholderText(f"Auto-hints from title: {', '.join(hints)}")
 
     def _start_generation(self) -> None:
         raw_video = self.video_path_edit.text().strip()
@@ -715,6 +834,11 @@ class AddView(QWidget):
 
         lang_mode = "original" if self.rb_original.isChecked() else "english"
         src_lang = str(self.orig_lang_combo.currentData() or "") or None if lang_mode == "original" else None
+        saved_rules = (
+            [ReplacementRule.from_dict(r) for r in self._settings.replacement_rules]
+            if self._settings is not None
+            else []
+        )
         opts = TranscriptionOptions(
             language_mode=lang_mode,
             source_language=src_lang,
@@ -722,6 +846,12 @@ class AddView(QWidget):
             cpu_usage=str(self.cpu_usage_combo.currentData() or "medium"),
             vad_filter=not self.disable_vad_cb.isChecked(),
             boost_dialogue=self.boost_dialogue_cb.isChecked(),
+            recover_gaps=self.recover_gaps_cb.isChecked(),
+            refine_low_confidence=(
+                self.refine_uncertain_cb.isEnabled() and self.refine_uncertain_cb.isChecked()
+            ),
+            glossary_terms=parse_glossary_input(self.glossary_edit.text()),
+            replacement_rules=saved_rules,
             subtitle_mode=self._mode,
             style=style,
         )

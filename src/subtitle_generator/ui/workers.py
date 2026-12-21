@@ -9,6 +9,10 @@ from PySide6.QtCore import QThread, Signal
 
 from subtitle_generator.core.progress import ProgressUpdate
 from subtitle_generator.core.srt_model import SubtitleDocument
+from subtitle_generator.services.model_manager import (
+    ModelDownloadCancelledError,
+    ModelManager,
+)
 from subtitle_generator.services.transcriber import (
     TranscriptionCancelledError,
     TranscriptionOptions,
@@ -250,5 +254,42 @@ class PackInstallWorker(QThread):
                 )
             else:
                 self.failed.emit("No language pack specified.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ModelDownloadWorker(QThread):
+    """Downloads an optional Enhanced Whisper speech model with progress and cancellation."""
+
+    progress = Signal(float, str)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(
+        self,
+        *,
+        model_name: str,
+        model_manager: ModelManager | None = None,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.model_name = model_name
+        self.model_manager = model_manager or ModelManager()
+        self._cancel_requested = False
+
+    def request_cancel(self) -> None:
+        self._cancel_requested = True
+
+    def run(self) -> None:
+        try:
+            self.model_manager.download_model(
+                self.model_name,
+                progress_cb=lambda frac, msg: self.progress.emit(frac, msg),
+                cancel_check=lambda: self._cancel_requested,
+            )
+            self.finished_ok.emit(f"Downloaded offline model: {self.model_name}")
+        except ModelDownloadCancelledError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))

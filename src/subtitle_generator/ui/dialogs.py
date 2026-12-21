@@ -12,21 +12,30 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from subtitle_generator.core.glossary import ReplacementRule
+from subtitle_generator.core.model_catalog import list_model_specs
 from subtitle_generator.core.settings import AppSettings
-from subtitle_generator.services.transcriber import list_cached_whisper_models
+from subtitle_generator.services.hardware import detect_hardware
+from subtitle_generator.services.model_manager import ModelManager
+from subtitle_generator.services.model_validation import validate_model_for_device
+from subtitle_generator.services.system_probe import probe_system
 from subtitle_generator.services.translator import OfflineTranslationService
-from subtitle_generator.ui.workers import PackInstallWorker
+from subtitle_generator.ui.workers import ModelDownloadWorker, PackInstallWorker
 
 
 class FolderSetupDialog(QDialog):
@@ -243,18 +252,52 @@ class OfflinePackManagerDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Offline Models & Language Packs")
-        self.setMinimumSize(540, 440)
+        self.setMinimumSize(680, 540)
         self.translator = translator
+        self.model_manager = ModelManager()
         self._worker: PackInstallWorker | None = None
+        self._dl_worker: ModelDownloadWorker | None = None
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
+
+        lbl_whisper = QLabel("Speech Recognition Models (Basic Default vs. Optional Enhanced)")
+        lbl_whisper.setProperty("role", "subtitle")
+        layout.addWidget(lbl_whisper)
+
+        self.model_table = QTableWidget(0, 5)
+        self.model_table.setHorizontalHeaderLabels(["Model", "Tier", "Size", "Device Status", "Action"])
+        self.model_table.verticalHeader().setVisible(False)
+        self.model_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.model_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        hdr = self.model_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.model_table.setMinimumHeight(210)
+        layout.addWidget(self.model_table)
+
+        dl_row = QHBoxLayout()
+        self.dl_progress = QProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn = QPushButton("Cancel Download")
+        self.dl_cancel_btn.setProperty("accent", "danger")
+        self.dl_cancel_btn.setProperty("compact", True)
+        self.dl_cancel_btn.setVisible(False)
+        self.dl_cancel_btn.clicked.connect(self._cancel_model_download)
+        dl_row.addWidget(self.dl_progress, 1)
+        dl_row.addWidget(self.dl_cancel_btn)
+        layout.addLayout(dl_row)
 
         lbl_argos = QLabel("Installed Offline Translation Languages (Argos Translate)")
         lbl_argos.setProperty("role", "subtitle")
         layout.addWidget(lbl_argos)
 
         self.lang_list = QListWidget()
+        self.lang_list.setMaximumHeight(110)
         layout.addWidget(self.lang_list)
 
         btn_row = QHBoxLayout()
@@ -264,14 +307,6 @@ class OfflinePackManagerDialog(QDialog):
         btn_row.addWidget(self.import_btn)
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
-
-        lbl_whisper = QLabel("Cached Offline Speech Models (faster-whisper)")
-        lbl_whisper.setProperty("role", "subtitle")
-        layout.addWidget(lbl_whisper)
-
-        self.whisper_list = QListWidget()
-        self.whisper_list.setMaximumHeight(110)
-        layout.addWidget(self.whisper_list)
 
         self.status_label = QLabel("")
         self.status_label.setProperty("role", "muted")
@@ -292,13 +327,96 @@ class OfflinePackManagerDialog(QDialog):
             for lang in installed:
                 self.lang_list.addItem(f"{lang.name} ({lang.code})")
 
-        self.whisper_list.clear()
-        models = list_cached_whisper_models()
-        if not models:
-            self.whisper_list.addItem("Models are cached locally automatically on first use.")
-        else:
-            for name in models:
-                self.whisper_list.addItem(name)
+        specs = list_model_specs()
+        profile = detect_hardware()
+        sys_info = probe_system(self.model_manager.cache_dir)
+        installed_models = self.model_manager.installed_models()
+
+        self.model_table.setRowCount(len(specs))
+        for row, spec in enumerate(specs):
+            is_inst = spec.name in installed_models
+            verdict = validate_model_for_device(spec, sys_info, profile, for_download=True)
+
+            self.model_table.setItem(row, 0, QTableWidgetItem(spec.name))
+            self.model_table.setItem(row, 1, QTableWidgetItem("Basic" if spec.tier == "basic" else "Enhanced"))
+            self.model_table.setItem(row, 2, QTableWidgetItem(f"~{spec.download_mb} MB"))
+
+            if is_inst:
+                status_txt = "Installed ✓"
+            elif verdict.is_blocked:
+                status_txt = f"Locked — {verdict.summary}"
+            elif verdict.status == "warn":
+                status_txt = f"Available (CPU slow) — {verdict.summary}"
+            else:
+                status_txt = "Available to Download"
+            status_item = QTableWidgetItem(status_txt)
+            status_item.setToolTip(status_txt)
+            self.model_table.setItem(row, 3, status_item)
+
+            if is_inst:
+                act_btn = QPushButton("Remove")
+                act_btn.setProperty("accent", "danger")
+                act_btn.setProperty("compact", True)
+                act_btn.clicked.connect(lambda _=False, n=spec.name: self._delete_model(n))
+            else:
+                act_btn = QPushButton("Locked" if verdict.is_blocked else "Download")
+                act_btn.setProperty("compact", True)
+                if not verdict.is_blocked:
+                    act_btn.setProperty("accent", "primary")
+                    act_btn.clicked.connect(lambda _=False, n=spec.name: self._download_model(n))
+                else:
+                    act_btn.setEnabled(False)
+                    act_btn.setToolTip(verdict.summary)
+            self.model_table.setCellWidget(row, 4, act_btn)
+
+    def _download_model(self, model_name: str) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            return
+        self.dl_progress.setVisible(True)
+        self.dl_progress.setValue(0)
+        self.dl_cancel_btn.setVisible(True)
+        self.status_label.setText(f"Preparing download for {model_name}...")
+        self._dl_worker = ModelDownloadWorker(
+            model_name=model_name,
+            model_manager=self.model_manager,
+            parent=self,
+        )
+        self._dl_worker.progress.connect(self._on_dl_progress)
+        self._dl_worker.finished_ok.connect(self._on_dl_ok)
+        self._dl_worker.failed.connect(self._on_dl_fail)
+        self._dl_worker.cancelled.connect(self._on_dl_cancelled)
+        self._dl_worker.start()
+
+    def _cancel_model_download(self) -> None:
+        if self._dl_worker is not None:
+            self._dl_worker.request_cancel()
+            self.status_label.setText("Cancelling download...")
+
+    def _on_dl_progress(self, frac: float, msg: str) -> None:
+        self.dl_progress.setValue(max(0, min(100, int(frac * 100))))
+        self.status_label.setText(msg)
+
+    def _on_dl_ok(self, msg: str) -> None:
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn.setVisible(False)
+        self.status_label.setText(msg)
+        self.refresh()
+
+    def _on_dl_fail(self, err: str) -> None:
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn.setVisible(False)
+        self.status_label.setText("")
+        QMessageBox.warning(self, "Download Failed", err)
+
+    def _on_dl_cancelled(self) -> None:
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn.setVisible(False)
+        self.status_label.setText("Download cancelled.")
+
+    def _delete_model(self, model_name: str) -> None:
+        if self.model_manager.delete_model(model_name):
+            self.status_label.setText(f"Removed cached model: {model_name}")
+            self.refresh()
 
     def _import_local_pack(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
@@ -325,3 +443,54 @@ class OfflinePackManagerDialog(QDialog):
         self.import_btn.setEnabled(True)
         self.status_label.setText("")
         QMessageBox.warning(self, "Install Failed", err)
+
+
+class FindReplaceDialog(QDialog):
+    """Find and replace words across all cues, with option to remember the rule for future runs."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Find & Replace in Subtitles")
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText("e.g., adventures")
+        self.replace_edit = QLineEdit()
+        self.replace_edit.setPlaceholderText("e.g., Avengers")
+        form.addRow("Find:", self.find_edit)
+        form.addRow("Replace with:", self.replace_edit)
+        layout.addLayout(form)
+
+        self.whole_word_cb = QCheckBox("Whole word only")
+        self.whole_word_cb.setChecked(True)
+        self.match_case_cb = QCheckBox("Match exact case")
+        self.remember_cb = QCheckBox("Remember this correction for future subtitles")
+        self.remember_cb.setChecked(True)
+        layout.addWidget(self.whole_word_cb)
+        layout.addWidget(self.match_case_cb)
+        layout.addWidget(self.remember_cb)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn:
+            ok_btn.setText("Replace All")
+            ok_btn.setProperty("accent", "primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def to_rule(self) -> ReplacementRule:
+        return ReplacementRule(
+            find=self.find_edit.text().strip(),
+            replace=self.replace_edit.text().strip(),
+            whole_word=self.whole_word_cb.isChecked(),
+            match_case=self.match_case_cb.isChecked(),
+        )
+
+    @property
+    def remember_rule(self) -> bool:
+        return self.remember_cb.isChecked()

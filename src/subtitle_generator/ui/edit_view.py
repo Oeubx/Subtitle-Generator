@@ -37,6 +37,7 @@ from subtitle_generator.core.consistency import (
     check_consistency,
 )
 from subtitle_generator.core.font_manager import FontManager
+from subtitle_generator.core.glossary import ReplacementRule, apply_replacements
 from subtitle_generator.core.srt_model import (
     STYLE_PRESETS,
     SubtitleCue,
@@ -48,7 +49,11 @@ from subtitle_generator.core.srt_model import (
     save_subtitle,
 )
 from subtitle_generator.services.translator import OfflineTranslationService
-from subtitle_generator.ui.dialogs import ShiftTimeDialog, TranslateDocumentDialog
+from subtitle_generator.ui.dialogs import (
+    FindReplaceDialog,
+    ShiftTimeDialog,
+    TranslateDocumentDialog,
+)
 from subtitle_generator.ui.workers import SegmentRetranscribeWorker, TranslationWorker
 
 
@@ -81,6 +86,11 @@ class _CueCardWidget(QFrame):
             warn_lbl = QLabel("!")
             warn_lbl.setProperty("badge", "pill")
             hdr.addWidget(warn_lbl)
+        if cue.confidence is not None and cue.confidence < 0.55:
+            unc_lbl = QLabel("?")
+            unc_lbl.setProperty("badge", "pill")
+            unc_lbl.setToolTip(f"Low recognition confidence ({cue.confidence:.0%}) — review recommended")
+            hdr.addWidget(unc_lbl)
         if cue.style_override is not None:
             st_lbl = QLabel("Styled")
             st_lbl.setProperty("badge", "pill")
@@ -107,6 +117,7 @@ class EditView(QWidget):
     """Bond Paper (left) + Zoom-In Cue & Video Editing Style Inspector (right)."""
 
     document_saved = Signal(object, str)  # (SubtitleDocument, saved_path)
+    replacement_rule_added = Signal(object)  # ReplacementRule
     open_in_vlc_requested = Signal(str, str)
 
     def __init__(
@@ -161,6 +172,15 @@ class EditView(QWidget):
         shift_btn.setProperty("compact", True)
         shift_btn.clicked.connect(self._open_shift_dialog)
 
+        replace_btn = QPushButton("Find && Replace...")
+        replace_btn.setProperty("compact", True)
+        replace_btn.clicked.connect(self.open_find_replace_dialog)
+
+        self.uncertain_btn = QPushButton("Next Uncertain")
+        self.uncertain_btn.setProperty("compact", True)
+        self.uncertain_btn.setToolTip("Jump to next low-confidence cue (Alt+U)")
+        self.uncertain_btn.clicked.connect(self.jump_to_next_uncertain)
+
         self.undo_btn = QPushButton("Undo")
         self.undo_btn.setProperty("compact", True)
         self.undo_btn.setEnabled(False)
@@ -179,6 +199,8 @@ class EditView(QWidget):
         top_bar.addWidget(self.check_fix_btn)
         top_bar.addWidget(self.issues_pill)
         top_bar.addWidget(shift_btn)
+        top_bar.addWidget(replace_btn)
+        top_bar.addWidget(self.uncertain_btn)
         top_bar.addWidget(self.undo_btn)
         top_bar.addWidget(self.redo_btn)
         top_bar.addStretch(1)
@@ -227,6 +249,7 @@ class EditView(QWidget):
         QShortcut(QKeySequence("Alt+Down"), self, activated=lambda: self.select_cue(self._selected_pos + 1))
         QShortcut(QKeySequence("Alt+Left"), self, activated=lambda: self._nudge_selected("start", -100))
         QShortcut(QKeySequence("Alt+Right"), self, activated=lambda: self._nudge_selected("start", 100))
+        QShortcut(QKeySequence("Alt+U"), self, activated=self.jump_to_next_uncertain)
 
         self.set_preview_aspect_ratio("16:9")
         self._render_bond_paper()
@@ -865,6 +888,54 @@ class EditView(QWidget):
         pos = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(pos, int):
             self.select_cue(pos)
+
+    def jump_to_next_uncertain(self) -> None:
+        """Select the next cue with low recognition confidence (< 0.55), wrapping around."""
+        if not self.document.cues:
+            return
+        total = len(self.document.cues)
+        start = (self._selected_pos + 1) % total
+        for offset in range(total):
+            idx = (start + offset) % total
+            conf = self.document.cues[idx].confidence
+            if conf is not None and conf < 0.55:
+                self.select_cue(idx)
+                return
+
+    def apply_find_replace(self, rule: ReplacementRule, *, remember: bool = False) -> int:
+        """Apply a ReplacementRule across all cues as one undoable edit."""
+        if not rule.find.strip() or not self.document.cues:
+            return 0
+        self._push_undo_snapshot()
+        total_hits = 0
+        for cue in self.document.cues:
+            updated, count = apply_replacements(cue.text, [rule])
+            if count > 0:
+                cue.text = updated
+                total_hits += count
+        if total_hits == 0:
+            self._undo_stack.pop()
+            self._sync_undo_buttons()
+            return 0
+        if remember:
+            self.replacement_rule_added.emit(rule)
+        self._refresh_consistency()
+        self._render_bond_paper()
+        self._sync_inspector_from_selection()
+        return total_hits
+
+    def open_find_replace_dialog(self) -> None:
+        if not self.document.cues:
+            return
+        dlg = FindReplaceDialog(self)
+        if dlg.exec():
+            rule = dlg.to_rule()
+            hits = self.apply_find_replace(rule, remember=dlg.remember_rule)
+            QMessageBox.information(
+                self,
+                "Find & Replace",
+                f"Updated {hits} occurrence(s)." if hits > 0 else "No matching words found.",
+            )
 
     def _open_shift_dialog(self) -> None:
         if not self.document.cues:
