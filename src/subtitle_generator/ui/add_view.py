@@ -386,7 +386,7 @@ class AddView(QWidget):
         self.live_text_edit = QPlainTextEdit()
         self.live_text_edit.setReadOnly(True)
         self.live_text_edit.setFixedHeight(170)
-        self.live_text_edit.setMaximumBlockCount(2_000)
+        self.live_text_edit.setMaximumBlockCount(10_000)
         self.live_text_edit.setPlaceholderText(
             "Transcribed lines will appear here in real time while subtitles are being created..."
         )

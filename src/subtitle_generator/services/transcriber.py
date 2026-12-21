@@ -40,13 +40,18 @@ LANGUAGE_NAMES: dict[str, str] = {
 
 
 MOVIE_VAD_PARAMETERS: dict[str, Any] = {
-    "threshold": 0.26,
-    "neg_threshold": 0.14,
-    "min_speech_duration_ms": 100,
+    "threshold": 0.22,
+    "neg_threshold": 0.10,
+    "min_speech_duration_ms": 80,
     "max_speech_duration_s": 15.0,
-    "min_silence_duration_ms": 550,
-    "speech_pad_ms": 350,
+    "min_silence_duration_ms": 500,
+    "speech_pad_ms": 400,
 }
+
+# Long-movie chunking guarantees flat RAM and prevents Silero VAD / Whisper drift past 1h 30m (supports 2.5h, 3h, 4h+)
+CHUNK_DURATION_SEC: float = 600.0  # 10-minute windows
+CHUNK_OVERLAP_SEC: float = 5.0  # 5-second overlap for seamless boundary deduplication
+AUDIBLE_CHUNK_RMS_THRESHOLD: float = 0.008
 
 _ISO2_TO_ISO3_LANG: dict[str, set[str]] = {
     "en": {"en", "eng", "english"},
@@ -241,17 +246,28 @@ def _highpass_rumble_filter(audio: np.ndarray, sample_rate: int = 16_000, cutoff
     return (audio - low_freq).astype(np.float32, copy=False)
 
 
+def _chunk_has_audible_speech_energy(audio: np.ndarray, sample_rate: int = 16_000) -> bool:
+    """Return True if a chunk contains non-silent energy (90th-percentile 1s RMS above threshold)."""
+    if audio.size < sample_rate:
+        return bool(audio.size > 0 and float(np.sqrt(np.mean(audio * audio))) > AUDIBLE_CHUNK_RMS_THRESHOLD)
+    n_blocks = audio.size // sample_rate
+    blocks = audio[: n_blocks * sample_rate].reshape(n_blocks, sample_rate)
+    block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+    return float(np.percentile(block_rms, 90)) > AUDIBLE_CHUNK_RMS_THRESHOLD
+
+
 def normalize_dialogue_audio(
     audio: np.ndarray,
     *,
     sample_rate: int = 16_000,
     boost_dialogue: bool = True,
 ) -> np.ndarray:
-    """Condition movie/HDTS audio into optimal Whisper/VAD range even when loud peaks exist.
+    """Condition movie/HDTS audio with 80 Hz rumble filter + local 3-second sliding-window AGC.
 
     - Removes DC offset and sub-80Hz theater/AC rumble.
-    - Applies RMS-aware soft-knee compression (tanh) so quiet dialogue is lifted cleanly
-      even when explosions or music spikes hit 0 dBFS.
+    - Computes a smooth local RMS envelope (3s window, 0.5s hop) so quiet whispered conversations
+      receive up to 8x local gain even when an explosion earlier/later in the movie hits 0 dBFS,
+      while pure silence (< 0.0025 RMS) stays unamplified.
     """
     if audio.size == 0:
         return audio
@@ -268,23 +284,43 @@ def normalize_dialogue_audio(
         return np.clip(centered, -1.0, 1.0)
 
     filtered = _highpass_rumble_filter(centered, sample_rate=sample_rate, cutoff_hz=80.0)
-    rms = float(np.sqrt(np.mean(filtered * filtered)))
-    if rms < 1e-5:
-        return np.clip(filtered, -1.0, 1.0)
+    target_rms = 0.14
+    silence_floor = 0.0025
+    max_gain = 8.0
 
-    # Target ~0.12 RMS with soft-knee tanh limiting so quiet voices rise without clipping loud SFX
-    target_rms = 0.12
-    if rms < target_rms:
-        drive = min(6.0, target_rms / rms)
-        boosted = np.tanh(filtered * np.float32(drive)).astype(np.float32, copy=False)
-        out_peak = float(np.max(np.abs(boosted)))
-        if out_peak > 1e-5:
-            boosted = boosted * np.float32(min(1.0, 0.92 / out_peak))
+    # Local 3-second sliding-window RMS envelope sampled every 0.5s
+    hop = max(256, sample_rate // 2)
+    if filtered.size >= hop * 4:
+        n_hops = (filtered.size + hop - 1) // hop
+        padded_len = n_hops * hop
+        if padded_len > filtered.size:
+            pad = np.zeros(padded_len - filtered.size, dtype=np.float32)
+            sq = np.concatenate((filtered * filtered, pad)).reshape(n_hops, hop)
+        else:
+            sq = (filtered * filtered).reshape(n_hops, hop)
+        hop_mean_sq = np.mean(sq, axis=1)
+
+        # Smooth over 6 hops (~3 seconds) for natural dialogue riding
+        kernel_len = min(6, n_hops)
+        kernel = np.ones(kernel_len, dtype=np.float32) / float(kernel_len)
+        local_rms = np.sqrt(np.maximum(0.0, np.convolve(hop_mean_sq, kernel, mode="same")))
+
+        gains = np.ones_like(local_rms, dtype=np.float32)
+        active = local_rms >= silence_floor
+        gains[active] = np.clip(target_rms / local_rms[active], 0.85, max_gain)
+
+        centers = (np.arange(n_hops, dtype=np.float32) + 0.5) * float(hop)
+        sample_idx = np.arange(filtered.size, dtype=np.float32)
+        gain_curve = np.interp(sample_idx, centers, gains).astype(np.float32, copy=False)
+        boosted = np.tanh(filtered * gain_curve).astype(np.float32, copy=False)
         return np.clip(boosted, -1.0, 1.0)
 
-    if peak > 1.0:
-        return np.clip(filtered / np.float32(peak) * np.float32(0.95), -1.0, 1.0)
-    return filtered
+    rms = float(np.sqrt(np.mean(filtered * filtered)))
+    if rms < silence_floor:
+        return np.clip(filtered, -1.0, 1.0)
+    drive = min(max_gain, target_rms / rms) if rms < target_rms else 1.0
+    boosted = np.tanh(filtered * np.float32(drive)).astype(np.float32, copy=False)
+    return np.clip(boosted, -1.0, 1.0)
 
 
 def align_audio_chunk_to_pts(
@@ -396,22 +432,33 @@ def decode_audio_file(
             )
             chunks.extend(aligned)
 
-        for frame_idx, frame in enumerate(container.decode(stream)):
-            if frame_idx % 200 == 0 and cancel_check and cancel_check():
-                raise TranscriptionCancelledError("Transcription cancelled by user.")
+        frame_idx = 0
+        for packet in container.demux(stream):
+            if packet.dts is None and packet.pts is None:
+                continue
+            try:
+                decoded_frames = packet.decode()
+            except Exception:
+                # Skip corrupt MKV/HDTS packets gracefully instead of truncating the rest of the movie
+                continue
 
-            frame_pts_sec: float | None = None
-            if time_base is not None and getattr(frame, "pts", None) is not None:
-                frame_pts_sec = float(frame.pts) * time_base - container_start_sec
+            for frame in decoded_frames:
+                if frame_idx % 200 == 0 and cancel_check and cancel_check():
+                    raise TranscriptionCancelledError("Transcription cancelled by user.")
+                frame_idx += 1
 
-            for res_idx, resampled in enumerate(resampler.resample(frame)):
-                arr = resampled.to_ndarray()
-                ch_names = [
-                    str(c.name).upper()
-                    for c in getattr(getattr(resampled, "layout", None), "channels", ())
-                ]
-                mono = downmix_dialogue_channels(arr, ch_names)
-                _append_mono(mono, frame_pts_sec if res_idx == 0 else None)
+                frame_pts_sec: float | None = None
+                if time_base is not None and getattr(frame, "pts", None) is not None:
+                    frame_pts_sec = float(frame.pts) * time_base - container_start_sec
+
+                for res_idx, resampled in enumerate(resampler.resample(frame)):
+                    arr = resampled.to_ndarray()
+                    ch_names = [
+                        str(c.name).upper()
+                        for c in getattr(getattr(resampled, "layout", None), "channels", ())
+                    ]
+                    mono = downmix_dialogue_channels(arr, ch_names)
+                    _append_mono(mono, frame_pts_sec if res_idx == 0 else None)
 
         # Flush any final buffered samples held inside the resampler FIR filter
         for flushed in resampler.resample(None):
@@ -425,11 +472,12 @@ def decode_audio_file(
 
     if not chunks:
         return np.zeros(sample_rate, dtype=np.float32)
-    return normalize_dialogue_audio(
-        np.concatenate(chunks),
-        sample_rate=sample_rate,
-        boost_dialogue=boost_dialogue,
-    )
+    # Return raw PTS-aligned float32 mono; per-chunk normalization runs inside transcribe_file()
+    # to keep peak memory flat even on 2.5h - 4h+ movies.
+    raw_audio = np.concatenate(chunks)
+    if boost_dialogue and raw_audio.size <= int(CHUNK_DURATION_SEC * sample_rate):
+        return normalize_dialogue_audio(raw_audio, sample_rate=sample_rate, boost_dialogue=True)
+    return raw_audio
 
 
 def extract_audio_segment(
@@ -825,61 +873,196 @@ class TranscriptionService:
                     pass
             return task_choice, lang_choice
 
-        def _run_inference(active_model: Any, active_profile: HardwareProfile) -> tuple[list[SubtitleCue], float, str]:
-            task_to_run, lang_to_run = _resolve_task_and_language(active_model)
-            beam_size = 2 if opts.quality == "fast" else 5
-            segments, info = active_model.transcribe(
-                audio_input,
+        def _offset_segment(seg: Any, offset_sec: float) -> Any:
+            if offset_sec <= 0.0:
+                return seg
+
+            class _OffsetWord:
+                __slots__ = ("start", "end", "word", "probability")
+
+                def __init__(self, w: Any) -> None:
+                    self.start = float(w.start) + offset_sec
+                    self.end = float(w.end) + offset_sec
+                    self.word = getattr(w, "word", "")
+                    self.probability = getattr(w, "probability", 1.0)
+
+            class _OffsetSegment:
+                __slots__ = ("start", "end", "text", "words", "no_speech_prob", "avg_logprob")
+
+                def __init__(self, s: Any) -> None:
+                    self.start = float(s.start) + offset_sec
+                    self.end = float(s.end) + offset_sec
+                    self.text = getattr(s, "text", "")
+                    raw_words = getattr(s, "words", None)
+                    self.words = [_OffsetWord(w) for w in raw_words] if raw_words else None
+                    self.no_speech_prob = getattr(s, "no_speech_prob", 0.0)
+                    self.avg_logprob = getattr(s, "avg_logprob", 0.0)
+
+            return _OffsetSegment(seg)
+
+        def _transcribe_window(
+            active_model: Any,
+            window_audio: Any,
+            *,
+            task_to_run: str,
+            lang_to_run: str | None,
+            beam_size: int,
+            use_vad: bool,
+        ):
+            return active_model.transcribe(
+                window_audio,
                 task=task_to_run,
                 language=lang_to_run,
                 beam_size=beam_size,
                 temperature=(0.0, 0.2, 0.4, 0.6, 0.8),
                 compression_ratio_threshold=2.6,
-                vad_filter=opts.vad_filter,
-                vad_parameters=MOVIE_VAD_PARAMETERS if opts.vad_filter else None,
+                vad_filter=use_vad,
+                vad_parameters=MOVIE_VAD_PARAMETERS if use_vad else None,
                 word_timestamps=opts.word_timestamps,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.75,
-                log_prob_threshold=-1.2,
+                no_speech_threshold=0.85,
+                log_prob_threshold=-1.5,
                 repetition_penalty=1.05,
-                hallucination_silence_threshold=2.0 if opts.word_timestamps else None,
+                hallucination_silence_threshold=None,
                 language_detection_segments=4,
             )
-            total_dur = float(getattr(info, "duration", 0.0) or audio_duration or 0.0)
-            det_code = str(getattr(info, "language", "") or lang_to_run or "en").lower()
+
+        def _run_inference(active_model: Any, active_profile: HardwareProfile) -> tuple[list[SubtitleCue], float, str]:
+            task_to_run, lang_to_run = _resolve_task_and_language(active_model)
+            beam_size = 2 if opts.quality == "fast" else 5
+
+            is_array = isinstance(audio_input, np.ndarray)
+            sr = 16_000
+            chunk_samples = int(CHUNK_DURATION_SEC * sr)
+            overlap_samples = int(CHUNK_OVERLAP_SEC * sr)
+            step_samples = max(sr, chunk_samples - overlap_samples)
+
+            # Build (chunk_start_sec, window_audio) slices — 10-minute chunks for long movies (2.5h, 3h, 4h+)
+            windows: list[tuple[float, Any]] = []
+            if is_array and audio_input.size > chunk_samples:
+                pos = 0
+                while pos < audio_input.size:
+                    end_pos = min(audio_input.size, pos + chunk_samples)
+                    windows.append((pos / float(sr), audio_input[pos:end_pos]))
+                    if end_pos >= audio_input.size:
+                        break
+                    pos += step_samples
+            else:
+                windows.append((0.0, audio_input))
+
+            total_dur = audio_duration
+            det_code = lang_to_run or "en"
             out_cues: list[SubtitleCue] = []
-            for seg in segments:
+            num_windows = len(windows)
+
+            for win_idx, (chunk_start_sec, raw_win) in enumerate(windows):
                 if cancel_check and cancel_check():
                     raise TranscriptionCancelledError("Transcription cancelled by user.")
-                prev_end = out_cues[-1].end_ms if out_cues else 0
-                seg_cues = build_cues_from_segment(
-                    seg,
-                    starting_index=len(out_cues) + 1,
-                    prev_end_ms=prev_end,
+
+                if isinstance(raw_win, np.ndarray) and num_windows > 1:
+                    win_audio: Any = normalize_dialogue_audio(
+                        raw_win, sample_rate=sr, boost_dialogue=opts.boost_dialogue
+                    )
+                else:
+                    win_audio = raw_win
+
+                overlap_cutoff_ms = (
+                    int(round((chunk_start_sec + CHUNK_OVERLAP_SEC * 0.5) * 1000))
+                    if win_idx > 0
+                    else 0
                 )
-                if not seg_cues:
-                    continue
-                for cue in seg_cues:
-                    out_cues.append(cue)
-                    if cue_cb:
-                        cue_cb(cue)
-                if total_dur > 0:
-                    seg_end = min(total_dur, max(float(seg.end), out_cues[-1].end_ms / 1000.0))
-                    frac = min(0.99, seg_end / total_dur)
-                    msg = f"Transcribing on {active_profile.display_label}..."
+
+                def _consume_window(use_vad_flag: bool) -> int:
+                    nonlocal total_dur, det_code
+                    segments, info = _transcribe_window(
+                        active_model,
+                        win_audio,
+                        task_to_run=task_to_run,
+                        lang_to_run=lang_to_run,
+                        beam_size=beam_size,
+                        use_vad=use_vad_flag,
+                    )
+                    if total_dur <= 0:
+                        total_dur = float(getattr(info, "duration", 0.0) or 0.0)
+                    info_lang = str(getattr(info, "language", "") or "").strip().lower()
+                    if info_lang and win_idx == 0 and not lang_to_run:
+                        det_code = info_lang
+
+                    added_in_window = 0
+                    for seg in segments:
+                        if cancel_check and cancel_check():
+                            raise TranscriptionCancelledError("Transcription cancelled by user.")
+                        shifted = _offset_segment(seg, chunk_start_sec)
+                        # Deduplicate overlap boundary echoes using raw acoustic midpoint before min-duration padding
+                        raw_mid_ms = int(round(((float(shifted.start) + float(shifted.end)) * 0.5) * 1000))
+                        if win_idx > 0 and raw_mid_ms < overlap_cutoff_ms:
+                            continue
+                        prev_end = out_cues[-1].end_ms if out_cues else 0
+                        seg_cues = build_cues_from_segment(
+                            shifted,
+                            starting_index=len(out_cues) + 1,
+                            prev_end_ms=prev_end,
+                        )
+                        if not seg_cues:
+                            continue
+                        for cue in seg_cues:
+                            cue.index = len(out_cues) + 1
+                            out_cues.append(cue)
+                            added_in_window += 1
+                            if cue_cb:
+                                cue_cb(cue)
+                        if total_dur > 0:
+                            seg_end = min(
+                                total_dur,
+                                max(float(shifted.end), out_cues[-1].end_ms / 1000.0 if out_cues else 0.0),
+                            )
+                            frac = min(0.99, seg_end / total_dur)
+                            msg = f"Transcribing on {active_profile.display_label}..."
+                            if update_cb:
+                                update_cb(
+                                    ProgressUpdate(
+                                        stage="transcribing",
+                                        fraction=frac,
+                                        message=msg,
+                                        processed=seg_end,
+                                        total=total_dur,
+                                        cues_count=len(out_cues),
+                                    )
+                                )
+                            if progress_cb:
+                                progress_cb(
+                                    min(0.98, 0.10 + 0.88 * frac),
+                                    f"Transcribing... ({len(out_cues)} cues)",
+                                )
+                    return added_in_window
+
+                added = _consume_window(opts.vad_filter)
+
+                # Zero-Drop Chunk Safety Net: if VAD collapsed on an audible chunk, retry that chunk with vad_filter=False
+                if (
+                    added == 0
+                    and opts.vad_filter
+                    and isinstance(win_audio, np.ndarray)
+                    and _chunk_has_audible_speech_energy(win_audio, sample_rate=sr)
+                ):
+                    _consume_window(False)
+
+                # Keep progress moving even across quiet/instrumental chunks
+                if total_dur > 0 and isinstance(raw_win, np.ndarray):
+                    chunk_end_sec = min(total_dur, chunk_start_sec + raw_win.size / float(sr))
+                    frac = min(0.99, chunk_end_sec / total_dur)
                     if update_cb:
                         update_cb(
                             ProgressUpdate(
                                 stage="transcribing",
                                 fraction=frac,
-                                message=msg,
-                                processed=seg_end,
+                                message=f"Transcribing on {active_profile.display_label}...",
+                                processed=chunk_end_sec,
                                 total=total_dur,
                                 cues_count=len(out_cues),
                             )
                         )
-                    if progress_cb:
-                        progress_cb(min(0.98, 0.10 + 0.88 * frac), f"Transcribing... ({len(out_cues)} cues)")
+
             return out_cues, total_dur, det_code
 
         try:
