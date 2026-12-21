@@ -40,6 +40,19 @@ QUALITY_PRESET_MODELS: dict[str, dict[str, str]] = {
     },
 }
 
+CPU_USAGE_PRESETS: tuple[str, ...] = ("low", "medium", "high")
+
+
+def resolve_cpu_threads(cpu_usage: str = "medium", cpu_count: int | None = None) -> int:
+    """Map 'low' | 'medium' | 'high' CPU usage preset to a safe CTranslate2 thread count."""
+    cores = max(1, int(cpu_count or os.cpu_count() or 4))
+    mode = (cpu_usage or "medium").strip().lower()
+    if mode == "low":
+        return max(1, min(3, int(round(cores * 0.25))))
+    if mode == "high":
+        return max(2, min(8, cores))
+    return max(2, min(6, int(round(cores * 0.50))))
+
 
 def resolve_model_for_quality(quality: str, profile: HardwareProfile) -> str:
     """Map plain-English quality preset ('fast' | 'balanced' | 'best') to a Whisper model."""
@@ -87,6 +100,7 @@ def _default_cuda_runtime_probe() -> bool:
 
 def detect_hardware(
     preferred_device: str = "auto",
+    cpu_usage: str = "medium",
     cuda_probe: Callable[[], int] | None = None,
     runtime_probe: Callable[[], bool] | None = None,
 ) -> HardwareProfile:
@@ -100,8 +114,7 @@ def detect_hardware(
     except Exception:
         cuda_count = 0
 
-    cpu_count = os.cpu_count() or 4
-    cpu_threads = max(2, min(8, cpu_count))
+    cpu_threads = resolve_cpu_threads(cpu_usage)
 
     pref = preferred_device.lower().strip()
     wants_cuda = (pref == "cuda" and cuda_count > 0) or (pref == "auto" and cuda_count > 0)

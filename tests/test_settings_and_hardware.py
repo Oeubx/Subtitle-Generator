@@ -6,7 +6,11 @@ from pathlib import Path
 
 from subtitle_generator.core import about_info
 from subtitle_generator.core.settings import AppSettings, SettingsStore
-from subtitle_generator.services.hardware import detect_hardware, resolve_model_for_quality
+from subtitle_generator.services.hardware import (
+    detect_hardware,
+    resolve_cpu_threads,
+    resolve_model_for_quality,
+)
 
 
 def test_settings_persistence_and_latest_3_recents(tmp_path: Path) -> None:
@@ -88,3 +92,28 @@ def test_about_info_placeholders_present() -> None:
     assert about_info.APP_NAME == "Subtitle Generator"
     assert about_info.REPOSITORY_URL.startswith("https://")
     assert len(about_info.CREATOR_SOCIALS) >= 3
+
+
+def test_cpu_usage_thread_scaling_and_settings_persistence(tmp_path: Path) -> None:
+    assert resolve_cpu_threads("low", cpu_count=8) == 2
+    assert resolve_cpu_threads("medium", cpu_count=8) == 4
+    assert resolve_cpu_threads("high", cpu_count=8) == 8
+
+    # High-core-count laptop/desktop clamping
+    assert resolve_cpu_threads("low", cpu_count=16) == 3
+    assert resolve_cpu_threads("medium", cpu_count=16) == 6
+    assert resolve_cpu_threads("high", cpu_count=16) == 8
+
+    low_prof = detect_hardware(preferred_device="cpu", cpu_usage="low", cuda_probe=lambda: 0)
+    high_prof = detect_hardware(preferred_device="cpu", cpu_usage="high", cuda_probe=lambda: 0)
+    assert low_prof.cpu_threads <= high_prof.cpu_threads
+
+    store = SettingsStore(config_path=tmp_path / "cpu_settings.json")
+    cfg = AppSettings(default_cpu_usage="low", live_transcript_enabled=False)
+    store.save(cfg)
+    loaded = store.load()
+    assert loaded.default_cpu_usage == "low"
+    assert loaded.live_transcript_enabled is False
+
+    fallback = AppSettings.from_dict({"default_cpu_usage": "extreme-invalid"})
+    assert fallback.default_cpu_usage == "medium"
