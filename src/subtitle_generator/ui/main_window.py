@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QIcon
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -21,7 +21,11 @@ from PySide6.QtWidgets import (
 )
 
 from subtitle_generator.core.font_manager import FontManager
-from subtitle_generator.core.resources import get_app_icon_path
+from subtitle_generator.core.resources import (
+    apply_win32_window_icon,
+    build_app_qicon,
+    destroy_win32_icons,
+)
 from subtitle_generator.core.settings import SettingsStore
 from subtitle_generator.services.translator import OfflineTranslationService
 from subtitle_generator.services.vlc_helper import launch_in_vlc
@@ -35,6 +39,7 @@ from subtitle_generator.ui.dialogs import (
 from subtitle_generator.ui.edit_view import EditView
 from subtitle_generator.ui.home_view import HomeView
 from subtitle_generator.ui.theme import get_theme_qss
+from subtitle_generator.ui.toast import DesktopToastPopup
 from subtitle_generator.ui.view_all_view import ViewAllView
 
 
@@ -55,8 +60,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(860, 580)
         self.setAcceptDrops(True)
 
-        icon_path = get_app_icon_path()
-        self._app_icon = QIcon(str(icon_path)) if icon_path is not None else QIcon()
+        self._app_icon = build_app_qicon()
+        self._win32_icon_handles: tuple[int, int] | None = None
         if not self._app_icon.isNull():
             self.setWindowIcon(self._app_icon)
 
@@ -172,6 +177,15 @@ class MainWindow(QMainWindow):
             self._tray_icon.messageClicked.connect(self._restore_from_notification)
             self._tray_icon.show()
 
+        # Reliable Antigravity-style bottom-right desktop toast popup (works even when minimized/DND)
+        self._toast_popup = DesktopToastPopup(
+            app_icon=self._app_icon,
+            theme=self.settings.theme,
+            parent=None,
+        )
+        self._toast_popup.open_app_requested.connect(self._restore_from_notification)
+        self._toast_popup.edit_subtitle_requested.connect(self._open_subtitle_from_toast)
+
         self.apply_theme(self.settings.theme)
         self._refresh_all_views()
         self.show_home()
@@ -187,6 +201,13 @@ class MainWindow(QMainWindow):
         self.settings.theme = normalized
         self.setStyleSheet(get_theme_qss(normalized))
         self.theme_toggle_btn.setText("☀ Light" if normalized == "dark" else "☾ Dark")
+        if hasattr(self, "_toast_popup") and self._toast_popup is not None:
+            self._toast_popup.apply_theme(normalized)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._win32_icon_handles is None:
+            self._win32_icon_handles = apply_win32_window_icon(int(self.winId()))
 
     def toggle_theme(self) -> None:
         next_theme = "dark" if self.settings.theme == "light" else "light"
@@ -280,10 +301,29 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def notify_if_background(self, title: str, body: str) -> bool:
-        """Show a native bottom-right OS toast notification when minimized or inactive."""
-        if not (self.isMinimized() or not self.isActiveWindow()):
+    def _open_subtitle_from_toast(self, path: str) -> None:
+        self._restore_from_notification()
+        self.open_subtitle_in_editor(path)
+
+    def notify_if_background(
+        self,
+        title: str,
+        body: str,
+        *,
+        subtitle_path: str | None = None,
+        force_toast: bool = False,
+    ) -> bool:
+        """Show a bottom-right desktop toast + OS alert when minimized, inactive, or on another tab."""
+        on_other_tab = self.stack.currentWidget() is not self.add_view
+        if not (force_toast or self.isMinimized() or not self.isActiveWindow() or on_other_tab):
             return False
+
+        self._toast_popup.show_notification(
+            title,
+            body,
+            subtitle_path=subtitle_path,
+            theme=self.settings.theme,
+        )
         QApplication.alert(self)
         if self._tray_icon is not None and self._tray_icon.supportsMessages():
             self._tray_icon.showMessage(
@@ -292,8 +332,7 @@ class MainWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information,
                 8_000,
             )
-            return True
-        return False
+        return True
 
     def _on_generation_completed(self, exported: list, video_path: str) -> None:
         for doc, path in exported:
@@ -311,15 +350,19 @@ class MainWindow(QMainWindow):
         if exported:
             names = ", ".join(p.name for _, p in exported)
             cue_count = len(exported[0][0].cues)
+            first_path = str(exported[0][1])
             self.notify_if_background(
-                "Subtitle Generator",
-                f"Subtitles finished: {names} ({cue_count} cues)",
+                "Subtitles Finished",
+                f"{names} ({cue_count} cues)",
+                subtitle_path=first_path,
+                force_toast=True,
             )
 
     def _on_generation_failed(self, err: str) -> None:
         self.notify_if_background(
-            "Subtitle Generator",
-            f"Subtitle generation stopped: {err[:120]}",
+            "Subtitle Generation Stopped",
+            err[:140],
+            force_toast=False,
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
@@ -344,6 +387,10 @@ class MainWindow(QMainWindow):
 
         if self._tray_icon is not None:
             self._tray_icon.hide()
+        if hasattr(self, "_toast_popup") and self._toast_popup is not None:
+            self._toast_popup.close()
+        destroy_win32_icons(self._win32_icon_handles)
+        self._win32_icon_handles = None
         event.accept()
 
     def _on_document_saved(self, doc, path: str) -> None:

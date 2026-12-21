@@ -189,7 +189,7 @@ def test_moving_progress_eta_close_blocker_and_background_toast(qtbot, tmp_path:
     win.closeEvent(ev)
     assert ev.isAccepted() is False
 
-    # 3. Background toast fires when inactive/minimized and stays silent when active
+    # 3. Background toast stays silent when active on ADD, fires DesktopToastPopup when minimized/background
     sent_toasts: list[tuple[str, str]] = []
     if win._tray_icon is not None:
         monkeypatch.setattr(win._tray_icon, "supportsMessages", lambda: True)
@@ -199,21 +199,41 @@ def test_moving_progress_eta_close_blocker_and_background_toast(qtbot, tmp_path:
             lambda title, body, *a, **kw: sent_toasts.append((title, body)),
         )
 
+    win.show_add()
     monkeypatch.setattr(win, "isMinimized", lambda: False)
     monkeypatch.setattr(win, "isActiveWindow", lambda: True)
     assert win.notify_if_background("Subtitle Generator", "Done") is False
 
+    demo_srt = tmp_path / "demo-english-1.srt"
+    demo_srt.write_text("1\n00:00:01,000 --> 00:00:02,500\nHello!\n", encoding="utf-8")
+
     monkeypatch.setattr(win, "isMinimized", lambda: True)
-    fired = win.notify_if_background("Subtitle Generator", "Subtitles finished: demo.srt")
+    fired = win.notify_if_background(
+        "Subtitles Finished",
+        "demo-english-1.srt (1 cues)",
+        subtitle_path=str(demo_srt),
+    )
+    assert fired is True
+    assert win._toast_popup.isVisible() is True
+    assert win._toast_popup.title_lbl.text() == "Subtitles Finished"
+    assert win._toast_popup.edit_btn.isHidden() is False
     if win._tray_icon is not None:
-        assert fired is True
         assert len(sent_toasts) == 1
 
-    # 4. Custom scroll app icon loads cleanly
-    from subtitle_generator.core.resources import get_app_icon_path
+    # Clicking 'Edit Subtitles' on the toast opens the generated subtitle directly in EditView
+    win._toast_popup.edit_btn.click()
+    assert win._toast_popup.isVisible() is False
+    assert win.stack.currentWidget() is win.edit_view
+    assert len(win.edit_view.document.cues) == 1
+
+    # 4. Custom scroll app icon builds all multi-resolution sizes cleanly
+    from subtitle_generator.core.resources import ICON_SIZES, build_app_qicon, get_app_icon_path
 
     icon_path = get_app_icon_path()
     assert icon_path is not None and icon_path.exists()
+    qicon = build_app_qicon()
+    assert qicon.isNull() is False
+    assert len(qicon.availableSizes()) >= len(ICON_SIZES)
     assert win.windowIcon().isNull() is False
 
 
