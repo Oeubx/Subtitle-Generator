@@ -66,9 +66,11 @@ class AppSettings:
     theme: str = "light"  # "light" | "dark"
     default_subtitle_mode: str = "movie"  # "movie" | "editor"
     default_save_mode: str = "single"  # "single" | "multiple"
-    default_quality: str = "balanced"  # "fast" | "balanced" | "best"
+    default_quality: str = "balanced"  # "fast" | "balanced" | "best" | "ultra" | "max"
     default_cpu_usage: str = "medium"  # "low" | "medium" | "high"
     live_transcript_enabled: bool = True
+    glossary_terms: list[str] = field(default_factory=list)
+    replacement_rules: list[dict[str, Any]] = field(default_factory=list)
     custom_fonts: list[str] = field(default_factory=list)
     saved_style_presets: dict[str, dict[str, Any]] = field(default_factory=dict)
     recent_subtitles: list[RecentSubtitleEntry] = field(default_factory=list)
@@ -131,6 +133,8 @@ class AppSettings:
             "default_quality": self.default_quality,
             "default_cpu_usage": self.default_cpu_usage,
             "live_transcript_enabled": self.live_transcript_enabled,
+            "glossary_terms": list(self.glossary_terms),
+            "replacement_rules": [dict(r) for r in self.replacement_rules],
             "custom_fonts": list(self.custom_fonts),
             "saved_style_presets": dict(self.saved_style_presets),
             "recent_subtitles": [entry.to_dict() for entry in self.recent_subtitles],
@@ -149,7 +153,7 @@ class AppSettings:
         if save_mode not in ("single", "multiple"):
             save_mode = "single"
         quality = str(data.get("default_quality", "balanced"))
-        if quality not in ("fast", "balanced", "best", "ultra"):
+        if quality not in ("fast", "balanced", "best", "ultra", "max"):
             quality = "balanced"
         cpu_usage = str(data.get("default_cpu_usage", "medium")).strip().lower()
         if cpu_usage not in ("low", "medium", "high"):
@@ -172,6 +176,12 @@ class AppSettings:
             default_quality=quality,
             default_cpu_usage=cpu_usage,
             live_transcript_enabled=live_enabled,
+            glossary_terms=[str(t).strip() for t in data.get("glossary_terms", []) if str(t).strip()],
+            replacement_rules=[
+                dict(r)
+                for r in data.get("replacement_rules", [])
+                if isinstance(r, dict) and str(r.get("find", "")).strip()
+            ],
             custom_fonts=[str(p) for p in data.get("custom_fonts", []) if p],
             saved_style_presets=dict(data.get("saved_style_presets", {})),
             recent_subtitles=recents,

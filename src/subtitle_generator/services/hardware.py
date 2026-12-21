@@ -33,12 +33,14 @@ QUALITY_PRESET_MODELS: dict[str, dict[str, str]] = {
         "balanced": "small",
         "best": "medium",
         "ultra": "large-v3-turbo",
+        "max": "large-v3",
     },
     "cpu": {
         "fast": "tiny",
         "balanced": "small",
         "best": "medium",
         "ultra": "large-v3-turbo",
+        "max": "large-v3",
     },
 }
 
@@ -57,9 +59,42 @@ def resolve_cpu_threads(cpu_usage: str = "medium", cpu_count: int | None = None)
 
 
 def resolve_model_for_quality(quality: str, profile: HardwareProfile) -> str:
-    """Map plain-English quality preset ('fast' | 'balanced' | 'best') to a Whisper model."""
+    """Map quality preset ('fast' | 'balanced' | 'best' | 'ultra' | 'max') to a Whisper model."""
     bucket = "cuda" if profile.device == "cuda" else "cpu"
     return QUALITY_PRESET_MODELS[bucket].get(quality.lower(), profile.recommended_model)
+
+
+def resolve_compute_type_for_model(model_name: str, profile: HardwareProfile) -> str:
+    """Return optimal compute_type for model_name (e.g. int8_float16 for large-v3 on 6GB GPUs)."""
+    if profile.device != "cuda":
+        return "int8"
+    from subtitle_generator.core.model_catalog import get_model_spec
+
+    return get_model_spec(model_name).compute_type_cuda
+
+
+def resolve_model_for_task(
+    model_name: str,
+    task: str,
+    profile: HardwareProfile,
+    *,
+    installed_models: set[str] | None = None,
+) -> str:
+    """Substitute translate-incapable models (e.g. large-v3-turbo) when task == 'translate'."""
+    from subtitle_generator.core.model_catalog import get_model_spec
+
+    spec = get_model_spec(model_name)
+    if task != "translate" or spec.supports_translate:
+        return spec.name
+
+    candidates = ("large-v3", "medium", "small") if profile.device == "cuda" else ("medium", "small")
+    for cand in candidates:
+        cand_spec = get_model_spec(cand)
+        if cand_spec.tier == "basic":
+            return cand
+        if installed_models is not None and cand in installed_models:
+            return cand
+    return "small"
 
 
 def _register_nvidia_wheel_dlls() -> None:
