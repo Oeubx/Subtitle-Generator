@@ -185,10 +185,10 @@ def test_offline_translator_preserves_timings_and_exports_single_and_multi(tmp_p
         save_mode="single",
     )
     assert len(single_out) == 1
-    assert single_out[0][1].name == "demo-movie-english.ass"
+    assert single_out[0][1].name == "demo-movie-english-1.ass"
     assert single_out[0][1].exists()
 
-    # Multiple file-languages mode -> base + each target language
+    # Multiple file-languages mode -> auto-increments english to -2 and creates spanish-1 / tagalog-1
     multi_out = translator.export_documents(
         doc,
         output_dir=tmp_path,
@@ -198,9 +198,9 @@ def test_offline_translator_preserves_timings_and_exports_single_and_multi(tmp_p
         save_mode="multiple",
     )
     assert [path.name for _, path in multi_out] == [
-        "demo-movie-english.ass",
-        "demo-movie-spanish.ass",
-        "demo-movie-tagalog.ass",
+        "demo-movie-english-2.ass",
+        "demo-movie-spanish-1.ass",
+        "demo-movie-tagalog-1.ass",
     ]
     assert all(path.exists() for _, path in multi_out)
 
@@ -239,8 +239,8 @@ def test_qthread_workers_emit_signals(qtbot, tmp_path: Path) -> None:
 
     exported = blocker.args[0]
     assert len(exported) == 2
-    assert exported[0][1].name == "clip-english.srt"
-    assert exported[1][1].name == "clip-spanish.srt"
+    assert "clip-english-1.srt" in [p.name for _, p in exported]
+    assert "clip-spanish-1.srt" in [p.name for _, p in exported]
 
     t_worker = TranslationWorker(
         document=exported[0][0],
@@ -254,6 +254,22 @@ def test_qthread_workers_emit_signals(qtbot, tmp_path: Path) -> None:
     t_worker.wait()
     assert t_blocker.args[0].language == "Tagalog"
     assert t_blocker.args[0].cues[0].text.startswith("(tl) ")
+
+
+def test_normalize_dialogue_audio_boosts_quiet_speech_despite_loud_peak() -> None:
+    from subtitle_generator.services.transcriber import normalize_dialogue_audio
+
+    # Simulate a movie with quiet 400Hz speech (0.02 amp) + a single loud 0.95 explosion spike
+    t = np.linspace(0, 1.0, 16_000, dtype=np.float32)
+    speech = 0.02 * np.sin(2.0 * np.pi * 400.0 * t).astype(np.float32)
+    speech[500] = 0.95
+
+    before_rms = float(np.sqrt(np.mean(speech * speech)))
+    boosted = normalize_dialogue_audio(speech, sample_rate=16_000, boost_dialogue=True)
+    after_rms = float(np.sqrt(np.mean(boosted * boosted)))
+
+    assert after_rms > before_rms * 3.0
+    assert float(np.max(np.abs(boosted))) <= 1.0
 
 
 @dataclass

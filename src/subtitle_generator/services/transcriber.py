@@ -40,12 +40,12 @@ LANGUAGE_NAMES: dict[str, str] = {
 
 
 MOVIE_VAD_PARAMETERS: dict[str, Any] = {
-    "threshold": 0.35,
-    "neg_threshold": 0.20,
-    "min_speech_duration_ms": 120,
+    "threshold": 0.26,
+    "neg_threshold": 0.14,
+    "min_speech_duration_ms": 100,
     "max_speech_duration_s": 15.0,
-    "min_silence_duration_ms": 450,
-    "speech_pad_ms": 200,
+    "min_silence_duration_ms": 550,
+    "speech_pad_ms": 350,
 }
 
 _ISO2_TO_ISO3_LANG: dict[str, set[str]] = {
@@ -98,6 +98,7 @@ class TranscriptionOptions:
     model_name: str | None = None  # optional explicit override (e.g. "small")
     preferred_device: str = "auto"  # "auto" | "cpu" | "cuda"
     vad_filter: bool = True
+    boost_dialogue: bool = True
     word_timestamps: bool = True
     local_files_only: bool = False
     subtitle_mode: str = "movie"  # "movie" | "editor"
@@ -221,8 +222,37 @@ def downmix_dialogue_channels(
     return np.mean(arr, axis=0, dtype=np.float32)
 
 
-def normalize_dialogue_audio(audio: np.ndarray) -> np.ndarray:
-    """Remove DC offset and gently boost quiet movie dialogue tracks into optimal VAD/Whisper range."""
+def _highpass_rumble_filter(audio: np.ndarray, sample_rate: int = 16_000, cutoff_hz: float = 80.0) -> np.ndarray:
+    """Fast pure-NumPy ~80 Hz rumble filter (vectorized block-mean subtraction) to cut theater/bass hum."""
+    if audio.size < 256:
+        return audio
+    # Moving-average window ~1/(2*cutoff_hz) removes sub-80Hz rumble without extra SciPy deps
+    win = max(16, int(sample_rate / (2.0 * cutoff_hz)))
+    if audio.size <= win * 2:
+        return audio
+    cumsum = np.empty(audio.size + 1, dtype=np.float64)
+    cumsum[0] = 0.0
+    np.cumsum(audio, dtype=np.float64, out=cumsum[1:])
+    half = win // 2
+    idx = np.arange(audio.size)
+    lo = np.maximum(0, idx - half)
+    hi = np.minimum(audio.size, idx + (win - half))
+    low_freq = (cumsum[hi] - cumsum[lo]) / (hi - lo)
+    return (audio - low_freq).astype(np.float32, copy=False)
+
+
+def normalize_dialogue_audio(
+    audio: np.ndarray,
+    *,
+    sample_rate: int = 16_000,
+    boost_dialogue: bool = True,
+) -> np.ndarray:
+    """Condition movie/HDTS audio into optimal Whisper/VAD range even when loud peaks exist.
+
+    - Removes DC offset and sub-80Hz theater/AC rumble.
+    - Applies RMS-aware soft-knee compression (tanh) so quiet dialogue is lifted cleanly
+      even when explosions or music spikes hit 0 dBFS.
+    """
     if audio.size == 0:
         return audio
     centered = audio.astype(np.float32, copy=False)
@@ -233,13 +263,28 @@ def normalize_dialogue_audio(audio: np.ndarray) -> np.ndarray:
     peak = float(np.max(np.abs(centered)))
     if peak < 1e-5:
         return centered
-    if peak < 0.45:
-        # Boost quiet movie masters toward 0.85 peak with a safe 5x gain ceiling
-        gain = min(5.0, 0.85 / peak)
-        centered = np.clip(centered * np.float32(gain), -1.0, 1.0)
-    elif peak > 1.0:
-        centered = np.clip(centered, -1.0, 1.0)
-    return centered
+
+    if not boost_dialogue:
+        return np.clip(centered, -1.0, 1.0)
+
+    filtered = _highpass_rumble_filter(centered, sample_rate=sample_rate, cutoff_hz=80.0)
+    rms = float(np.sqrt(np.mean(filtered * filtered)))
+    if rms < 1e-5:
+        return np.clip(filtered, -1.0, 1.0)
+
+    # Target ~0.12 RMS with soft-knee tanh limiting so quiet voices rise without clipping loud SFX
+    target_rms = 0.12
+    if rms < target_rms:
+        drive = min(6.0, target_rms / rms)
+        boosted = np.tanh(filtered * np.float32(drive)).astype(np.float32, copy=False)
+        out_peak = float(np.max(np.abs(boosted)))
+        if out_peak > 1e-5:
+            boosted = boosted * np.float32(min(1.0, 0.92 / out_peak))
+        return np.clip(boosted, -1.0, 1.0)
+
+    if peak > 1.0:
+        return np.clip(filtered / np.float32(peak) * np.float32(0.95), -1.0, 1.0)
+    return filtered
 
 
 def align_audio_chunk_to_pts(
@@ -283,6 +328,7 @@ def decode_audio_file(
     *,
     sample_rate: int = 16_000,
     source_language: str | None = None,
+    boost_dialogue: bool = True,
     cancel_check: Callable[[], bool] | None = None,
 ) -> np.ndarray:
     """Decode full .mkv/.mp4 audio to PTS-aligned, dialogue-enhanced 16kHz mono float32 via PyAV.
@@ -379,7 +425,11 @@ def decode_audio_file(
 
     if not chunks:
         return np.zeros(sample_rate, dtype=np.float32)
-    return normalize_dialogue_audio(np.concatenate(chunks))
+    return normalize_dialogue_audio(
+        np.concatenate(chunks),
+        sample_rate=sample_rate,
+        boost_dialogue=boost_dialogue,
+    )
 
 
 def extract_audio_segment(
@@ -721,6 +771,7 @@ class TranscriptionService:
             audio_input = decode_audio_file(
                 vpath,
                 source_language=opts.source_language,
+                boost_dialogue=opts.boost_dialogue,
                 cancel_check=cancel_check,
             )
 
@@ -782,6 +833,8 @@ class TranscriptionService:
                 task=task_to_run,
                 language=lang_to_run,
                 beam_size=beam_size,
+                temperature=(0.0, 0.2, 0.4, 0.6, 0.8),
+                compression_ratio_threshold=2.6,
                 vad_filter=opts.vad_filter,
                 vad_parameters=MOVIE_VAD_PARAMETERS if opts.vad_filter else None,
                 word_timestamps=opts.word_timestamps,

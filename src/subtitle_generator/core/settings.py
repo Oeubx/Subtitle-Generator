@@ -149,7 +149,7 @@ class AppSettings:
         if save_mode not in ("single", "multiple"):
             save_mode = "single"
         quality = str(data.get("default_quality", "balanced"))
-        if quality not in ("fast", "balanced", "best"):
+        if quality not in ("fast", "balanced", "best", "ultra"):
             quality = "balanced"
         cpu_usage = str(data.get("default_cpu_usage", "medium")).strip().lower()
         if cpu_usage not in ("low", "medium", "high"):

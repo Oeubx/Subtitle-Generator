@@ -32,11 +32,13 @@ QUALITY_PRESET_MODELS: dict[str, dict[str, str]] = {
         "fast": "base",
         "balanced": "small",
         "best": "medium",
+        "ultra": "large-v3-turbo",
     },
     "cpu": {
         "fast": "tiny",
         "balanced": "small",
         "best": "medium",
+        "ultra": "large-v3-turbo",
     },
 }
 
