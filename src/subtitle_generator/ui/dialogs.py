@@ -494,3 +494,55 @@ class FindReplaceDialog(QDialog):
     @property
     def remember_rule(self) -> bool:
         return self.remember_cb.isChecked()
+
+
+class UninstallConfirmDialog(QDialog):
+    """Explicit confirmation dialog listing every app-owned folder and size to remove."""
+
+    def __init__(self, plan, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        from subtitle_generator.services.uninstaller import format_bytes
+
+        self.plan = plan
+        self.setWindowTitle("Uninstall Subtitle Generator")
+        self.setMinimumWidth(520)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+
+        intro = QLabel(
+            "Select which Subtitle Generator-owned items to remove. "
+            "Your movies, generated .srt/.ass subtitles, VLC Media Player, "
+            "and any pre-existing Python or system programs will NOT be touched."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self._checks: list[tuple[QCheckBox, object]] = []
+        for target in plan.targets:
+            if not target.exists:
+                continue
+            size_str = format_bytes(target.size_bytes)
+            cb = QCheckBox(f"{target.label} ({size_str})\n{target.path}")
+            cb.setChecked(target.default_selected)
+            layout.addWidget(cb)
+            self._checks.append((cb, target))
+
+        if not self._checks:
+            empty = QLabel("No app-owned data or downloaded models were found on disk.")
+            empty.setProperty("role", "muted")
+            layout.addWidget(empty)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn:
+            ok_btn.setText("Uninstall Selected")
+            ok_btn.setProperty("accent", "danger")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_targets(self) -> list:
+        """Return only the targets checked by the user."""
+        return [target for cb, target in self._checks if cb.isChecked()]
+
