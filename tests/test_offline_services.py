@@ -14,6 +14,9 @@ from subtitle_generator.services.transcriber import (
     TranscriptionCancelledError,
     TranscriptionOptions,
     TranscriptionService,
+    align_audio_chunk_to_pts,
+    build_cues_from_segment,
+    downmix_dialogue_channels,
 )
 from subtitle_generator.services.translator import (
     OfflineTranslationService,
@@ -128,7 +131,9 @@ def test_transcriber_mid_inference_cublas_error_falls_back_to_cpu(tmp_path: Path
 
     monkeypatch.setattr(
         "subtitle_generator.services.transcriber.detect_hardware",
-        lambda preferred_device="auto": HardwareProfile("cuda", "float16", 4, 1, "small"),
+        lambda preferred_device="auto", cpu_usage="medium": HardwareProfile(
+            "cuda", "float16", 4, 1, "small"
+        ),
     )
 
     svc = TranscriptionService(model_factory=_LazyCublasModel, cache_dir=tmp_path / "cache")
@@ -249,3 +254,154 @@ def test_qthread_workers_emit_signals(qtbot, tmp_path: Path) -> None:
     t_worker.wait()
     assert t_blocker.args[0].language == "Tagalog"
     assert t_blocker.args[0].cues[0].text.startswith("(tl) ")
+
+
+@dataclass
+class _FakeWord:
+    start: float
+    end: float
+    word: str
+    probability: float = 0.92
+
+
+@dataclass
+class _FakeWordSegment:
+    start: float
+    end: float
+    text: str
+    words: list[_FakeWord] | None = None
+    no_speech_prob: float = 0.05
+    avg_logprob: float = -0.25
+
+
+def test_word_timestamp_cue_splitting_prevents_lingering_across_silent_gaps() -> None:
+    # Simulates a movie scene where "Watch out!" at 60.0s..61.1s is followed by 40s of action silence
+    # before "Get in the car!" at 102.0s..103.4s inside a merged segment.
+    merged_seg = _FakeWordSegment(
+        start=60.0,
+        end=103.4,
+        text=" Watch out! Get in the car!",
+        words=[
+            _FakeWord(60.00, 60.55, " Watch"),
+            _FakeWord(60.58, 61.10, " out!"),
+            _FakeWord(102.00, 102.35, " Get"),
+            _FakeWord(102.38, 102.60, " in"),
+            _FakeWord(102.62, 102.85, " the"),
+            _FakeWord(102.88, 103.40, " car!"),
+        ],
+    )
+    cues = build_cues_from_segment(merged_seg, starting_index=1)
+    assert len(cues) == 2
+    assert cues[0].text == "Watch out!"
+    # First cue ends around ~61.3s — never persisting across the 40-second gap to 102s!
+    assert cues[0].end_ms < 63_000
+    assert cues[1].text == "Get in the car!"
+    assert cues[1].start_ms >= 101_900
+
+    # Watermark / low-confidence credit hallucinations are filtered out cleanly
+    amara_seg = _FakeWordSegment(1.0, 4.0, "Subtitles by the Amara.org community")
+    assert build_cues_from_segment(amara_seg) == []
+
+    low_conf_thanks = _FakeWordSegment(
+        10.0,
+        14.0,
+        "Thank you for watching.",
+        words=[_FakeWord(10.0, 11.0, " Thank", probability=0.12)],
+        no_speech_prob=0.85,
+    )
+    assert build_cues_from_segment(low_conf_thanks) == []
+
+
+def test_smart_english_asr_vs_foreign_translation_routing(tmp_path: Path) -> None:
+    video = tmp_path / "english-movie.mkv"
+    video.write_bytes(b"dummy")
+    calls: list[dict[str, Any]] = []
+    init_threads: list[int] = []
+    detected_lang = "en"
+
+    class _DetectCapableModel(_FakeWhisperModel):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            init_threads.append(int(kwargs.get("cpu_threads", 0)))
+
+        def detect_language(self, **kwargs: Any):
+            return detected_lang, 0.93, [(detected_lang, 0.93)]
+
+        def transcribe(self, audio: Any, **kwargs: Any):
+            calls.append(kwargs)
+            return iter([_FakeSegment(1.0, 2.6, "Hold the door!")]), _FakeInfo(
+                language=detected_lang, duration=10.0
+            )
+
+    svc = TranscriptionService(
+        model_factory=_DetectCapableModel,
+        cache_dir=tmp_path / "cache",
+        audio_decoder=lambda p, cancel_check=None: np.ones(16_000 * 4, dtype=np.float32) * 0.2,
+    )
+
+    # 1. English movie in "english" mode -> native English ASR (task='transcribe', language='en')
+    res_en = svc.transcribe_file(
+        video,
+        TranscriptionOptions(language_mode="english", cpu_usage="low", preferred_device="cpu"),
+    )
+    assert calls[-1]["task"] == "transcribe"
+    assert calls[-1]["language"] == "en"
+    assert calls[-1]["word_timestamps"] is True
+    assert calls[-1]["condition_on_previous_text"] is False
+    assert res_en.document.cues[0].text == "Hold the door!"
+
+    # 2. Foreign (Japanese) movie in "english" mode -> speech translation (task='translate', language='ja')
+    detected_lang = "ja"
+    svc.transcribe_file(
+        video,
+        TranscriptionOptions(language_mode="english", cpu_usage="high", preferred_device="cpu"),
+    )
+    assert calls[-1]["task"] == "translate"
+    assert calls[-1]["language"] == "ja"
+    # Switching cpu_usage from 'low' to 'high' reloaded the model with a different thread count
+    assert len(init_threads) == 2
+
+
+def test_pts_alignment_51_surround_center_boost_and_worker_live_cues(qtbot, tmp_path: Path) -> None:
+    # 5.1 surround: quiet speech in FC (0.30) + huge explosion rumble in LFE (1.00)
+    surround = np.zeros((6, 160), dtype=np.float32)
+    surround[2, :] = 0.30  # FC dialogue
+    surround[3, :] = 1.00  # LFE sub-bass rumble (must be dropped)
+    mono = downmix_dialogue_channels(surround, ["FL", "FR", "FC", "LFE", "BL", "BR"])
+    assert mono.shape == (160,)
+    assert np.allclose(mono, 0.21, atol=1e-4)
+
+    # Positive PTS offset (+1.0s silent studio logo) pads 16,000 zero samples
+    tone = np.ones(8_000, dtype=np.float32) * 0.5
+    padded_chunks, written = align_audio_chunk_to_pts(
+        tone, frame_start_sec=1.0, written_samples=0, sample_rate=16_000
+    )
+    assert written == 24_000
+    merged = np.concatenate(padded_chunks)
+    assert np.all(merged[:16_000] == 0.0)
+    assert np.all(merged[16_000:] == 0.5)
+
+    # Negative pre-roll encoder delay (-0.1s = 1,600 samples) trims leading pre-roll
+    trimmed_chunks, written_trim = align_audio_chunk_to_pts(
+        tone, frame_start_sec=-0.1, written_samples=0, sample_rate=16_000
+    )
+    assert written_trim == 6_400
+    assert np.concatenate(trimmed_chunks).shape[0] == 6_400
+
+    # TranscriptionWorker emits live cue_received signals in real time
+    video = tmp_path / "live.mp4"
+    video.write_bytes(b"dummy")
+    streamed_cues: list[SubtitleCue] = []
+    worker = TranscriptionWorker(
+        video_path=video,
+        output_dir=tmp_path,
+        options=TranscriptionOptions(language_mode="english"),
+        transcriber=TranscriptionService(model_factory=_FakeWhisperModel, cache_dir=tmp_path / "c"),
+        translator=OfflineTranslationService(),
+    )
+    worker.cue_received.connect(streamed_cues.append)
+    with qtbot.waitSignal(worker.finished_ok, timeout=5_000):
+        worker.start()
+    worker.wait()
+    assert len(streamed_cues) == 2
+    assert streamed_cues[0].text == "First line"
