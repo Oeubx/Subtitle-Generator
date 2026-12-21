@@ -127,14 +127,18 @@ def test_ass_color_conversion_and_round_trip(tmp_path: Path) -> None:
 
 def test_output_filename_builder_and_shift(tmp_path: Path) -> None:
     video = tmp_path / "My Movie (2026).mkv"
-    assert build_output_subtitle_path(tmp_path, video, "English", "movie") == (
-        tmp_path / "My Movie (2026)-english.srt"
-    )
+    p1 = build_output_subtitle_path(tmp_path, video, "English", "movie")
+    assert p1 == tmp_path / "My Movie (2026)-english-1.srt"
+    # Auto-increments to -2 when -1 already exists so re-runs never overwrite
+    p1.write_text("existing", encoding="utf-8")
+    p2 = build_output_subtitle_path(tmp_path, video, "English", "movie")
+    assert p2 == tmp_path / "My Movie (2026)-english-2.srt"
+
     assert build_output_subtitle_path(tmp_path, video, "Japanese", "movie") == (
-        tmp_path / "My Movie (2026)-japanese.srt"
+        tmp_path / "My Movie (2026)-japanese-1.srt"
     )
     assert build_output_subtitle_path(tmp_path, video, "Tagalog", "editor") == (
-        tmp_path / "My Movie (2026)-tagalog.ass"
+        tmp_path / "My Movie (2026)-tagalog-1.ass"
     )
 
     doc = parse_srt_text(

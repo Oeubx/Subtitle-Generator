@@ -275,12 +275,31 @@ def build_output_subtitle_path(
     video_path: Path | str,
     language_name: str = "English",
     mode: str = "movie",
+    *,
+    count: int | None = None,
 ) -> Path:
-    """Build VLC-friendly filename: <video-name>-<language>.srt (or .ass in editor mode)."""
+    """Build non-overwriting VLC-friendly filename: <video-name>-<language>-<count>.srt (or .ass).
+
+    When count is None, automatically selects the next available integer starting at 1
+    (e.g. movie-english-1.srt, movie-english-2.srt) so re-runs never overwrite earlier files.
+    """
+    out_root = Path(output_dir)
     video = Path(video_path)
     ext = ".ass" if mode == "editor" else ".srt"
     lang_slug = slugify_language(language_name)
-    return Path(output_dir) / f"{video.stem}-{lang_slug}{ext}"
+
+    if count is not None:
+        return out_root / f"{video.stem}-{lang_slug}-{max(1, int(count))}{ext}"
+
+    n = 1
+    while True:
+        candidate = out_root / f"{video.stem}-{lang_slug}-{n}{ext}"
+        try:
+            if not candidate.exists():
+                return candidate
+        except OSError:
+            return candidate
+        n += 1
 
 
 def _read_text_with_fallback(path: Path) -> str:
