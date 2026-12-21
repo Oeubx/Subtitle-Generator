@@ -421,3 +421,128 @@ def test_pts_alignment_51_surround_center_boost_and_worker_live_cues(qtbot, tmp_
     worker.wait()
     assert len(streamed_cues) == 2
     assert streamed_cues[0].text == "First line"
+
+
+def test_chunked_long_movie_covers_2h40m_windows_and_deduplicates_overlap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify multi-chunk transcription spans 17 chunks (= 2h 40m at 10-min windows) without cutoff or overlap dupes."""
+    import subtitle_generator.services.transcriber as tr
+
+    # Use 2s chunks with 0.5s overlap over 25s -> 17 chunks (same chunk count as a 2h 40m movie at 10m chunks)
+    monkeypatch.setattr(tr, "CHUNK_DURATION_SEC", 2.0)
+    monkeypatch.setattr(tr, "CHUNK_OVERLAP_SEC", 0.5)
+
+    video = tmp_path / "epic_2h40m.mkv"
+    video.write_bytes(b"dummy")
+    audio_25s = (0.05 * np.sin(2.0 * np.pi * 400.0 * np.linspace(0, 25.0, 25 * 16_000, dtype=np.float32))).astype(
+        np.float32
+    )
+
+    chunk_calls = [0]
+
+    class _ChunkedModel:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def detect_language(self, **kwargs: Any):
+            return ("en", 0.99, None)
+
+        def transcribe(self, audio: Any, **kwargs: Any):
+            idx = chunk_calls[0]
+            chunk_calls[0] += 1
+            # Emit one overlap-boundary cue (0.05..0.20s, should be dropped on chunk > 0) and one main cue (0.9..1.4s)
+            segs = [
+                _FakeSegment(0.05, 0.20, f"Overlap echo {idx}"),
+                _FakeSegment(0.90, 1.40, f"Act line {idx}"),
+            ]
+            return iter(segs), _FakeInfo(language="en", duration=len(audio) / 16_000.0)
+
+    svc = TranscriptionService(
+        model_factory=_ChunkedModel,
+        cache_dir=tmp_path / "cache",
+        audio_decoder=lambda path, cancel_check=None: audio_25s,
+    )
+    res = svc.transcribe_file(
+        video,
+        TranscriptionOptions(language_mode="english", word_timestamps=False),
+    )
+
+    assert chunk_calls[0] >= 16
+    texts = [c.text for c in res.document.cues]
+    # First chunk keeps its start cue; subsequent chunks drop overlap echoes (< 0.25s) and keep every main cue
+    assert "Act line 0" in texts
+    assert f"Act line {chunk_calls[0] - 1}" in texts
+    assert "Overlap echo 5" not in texts
+    # Strictly monotonic timestamps through the very end of the movie
+    assert res.document.cues[-1].start_ms > 23_000
+    for i in range(len(res.document.cues) - 1):
+        assert res.document.cues[i].end_ms <= res.document.cues[i + 1].start_ms
+
+
+def test_chunked_transcription_retries_without_vad_when_audible_chunk_returns_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subtitle_generator.services.transcriber as tr
+
+    monkeypatch.setattr(tr, "CHUNK_DURATION_SEC", 2.0)
+    monkeypatch.setattr(tr, "CHUNK_OVERLAP_SEC", 0.5)
+
+    video = tmp_path / "noisy_hdts.mkv"
+    video.write_bytes(b"dummy")
+    audio_4s = (0.10 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 4.0, 4 * 16_000, dtype=np.float32))).astype(
+        np.float32
+    )
+    vad_flags_seen: list[bool] = []
+
+    class _CollapsedVadModel:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def detect_language(self, **kwargs: Any):
+            return ("en", 0.99, None)
+
+        def transcribe(self, audio: Any, **kwargs: Any):
+            use_vad = bool(kwargs.get("vad_filter", True))
+            vad_flags_seen.append(use_vad)
+            if use_vad:
+                # Simulate Silero VAD dropping all speech on a noisy HDTS chunk
+                return iter([]), _FakeInfo(language="en", duration=len(audio) / 16_000.0)
+            return iter([_FakeSegment(0.6, 1.4, "Recovered quiet line")]), _FakeInfo(
+                language="en", duration=len(audio) / 16_000.0
+            )
+
+    svc = TranscriptionService(
+        model_factory=_CollapsedVadModel,
+        cache_dir=tmp_path / "cache",
+        audio_decoder=lambda path, cancel_check=None: audio_4s,
+    )
+    res = svc.transcribe_file(
+        video,
+        TranscriptionOptions(language_mode="english", vad_filter=True, word_timestamps=False),
+    )
+
+    assert True in vad_flags_seen and False in vad_flags_seen
+    assert any("Recovered quiet line" in c.text for c in res.document.cues)
+
+
+def test_local_agc_lifts_quiet_scene_after_loud_explosion_without_amplifying_silence() -> None:
+    from subtitle_generator.services.transcriber import normalize_dialogue_audio
+
+    sr = 16_000
+    t_seg = np.linspace(0, 3.0, 3 * sr, dtype=np.float32)
+    loud_explosion = (0.85 * np.sin(2.0 * np.pi * 300.0 * t_seg)).astype(np.float32)
+    pure_silence = np.full(3 * sr, 0.0001, dtype=np.float32)
+    quiet_dialogue = (0.015 * np.sin(2.0 * np.pi * 450.0 * t_seg)).astype(np.float32)
+
+    combined = np.concatenate([loud_explosion, pure_silence, quiet_dialogue])
+    out = normalize_dialogue_audio(combined, sample_rate=sr, boost_dialogue=True)
+
+    # Middle of quiet dialogue window (7s..8.5s) is lifted significantly despite the earlier loud explosion
+    quiet_before_rms = float(np.sqrt(np.mean(quiet_dialogue[sr : 2 * sr] ** 2)))
+    quiet_after_rms = float(np.sqrt(np.mean(out[7 * sr : 8 * sr] ** 2)))
+    silence_after_rms = float(np.sqrt(np.mean(out[4 * sr : 5 * sr] ** 2)))
+
+    assert quiet_after_rms > quiet_before_rms * 4.0
+    assert silence_after_rms < 0.01
+    assert float(np.max(np.abs(out))) <= 1.0
