@@ -111,3 +111,21 @@ def test_min_gap_rule_and_fix() -> None:
     assert fixed.cues[1].start_ms - fixed.cues[0].end_ms >= 40
     after = check_consistency(fixed, cfg)
     assert after.is_clean
+
+
+def test_short_lingering_cue_clamped_and_idempotent() -> None:
+    doc = SubtitleDocument(
+        cues=[
+            # 4-char interjection persisting for 6.5s across a silent movie gap
+            SubtitleCue(1, 10_000, 16_500, "Run!"),
+            SubtitleCue(2, 25_000, 27_000, "Get to the chopper!"),
+        ]
+    )
+    report = check_consistency(doc)
+    assert any(i.rule_id == "DURATION_BOUNDS" and i.cue_position == 0 for i in report.issues)
+
+    fixed = auto_fix_document(doc)
+    assert fixed.cues[0].duration_ms == 2_200
+    assert fixed.cues[0].end_ms == 12_200
+    assert check_consistency(fixed).is_clean
+    assert auto_fix_document(fixed).cues[0].end_ms == fixed.cues[0].end_ms

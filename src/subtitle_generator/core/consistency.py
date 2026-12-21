@@ -56,6 +56,19 @@ class ConsistencyReport:
         return len(self.issues) == 0
 
 
+def max_linger_duration_ms(text: str, config: ConsistencyConfig | None = None) -> int:
+    """Compute maximum natural display duration for a cue based on its visible character count.
+
+    Prevents short 1-2 word movie subtitles (e.g. 'Run!') from lingering on screen for 6-7 seconds
+    across silent gaps while still allowing up to config.max_duration_ms for full two-line sentences.
+    """
+    cfg = config or ConsistencyConfig()
+    char_count = len(text.replace("\r\n", "\n").replace("\n", "").strip())
+    floor_ms = max(2_200, cfg.default_duration_ms)
+    dynamic_ms = 1_400 + char_count * 100
+    return min(cfg.max_duration_ms, max(floor_ms, dynamic_ms))
+
+
 def wrap_subtitle_text(text: str, max_line_chars: int = 42, max_lines: int = 2) -> str:
     """Cleanly balance and word-wrap subtitle text into readable lines."""
     collapsed = " ".join(part.strip() for part in text.replace("\r\n", "\n").split("\n") if part.strip())
@@ -136,6 +149,7 @@ def check_consistency(
             )
         else:
             dur = cue.duration_ms
+            max_cue_dur = max_linger_duration_ms(cue.plain_text, cfg)
             if dur < cfg.min_duration_ms:
                 issues.append(
                     ConsistencyIssue(
@@ -147,14 +161,14 @@ def check_consistency(
                         auto_fixable=True,
                     )
                 )
-            elif dur > cfg.max_duration_ms:
+            elif dur > max_cue_dur:
                 issues.append(
                     ConsistencyIssue(
                         rule_id="DURATION_BOUNDS",
                         severity="warning",
                         cue_position=i,
                         cue_number=cue.index,
-                        message=f"Duration {dur}ms exceeds {cfg.max_duration_ms}ms.",
+                        message=f"Duration {dur}ms exceeds {max_cue_dur}ms for this line length.",
                         auto_fixable=True,
                     )
                 )
@@ -267,10 +281,11 @@ def auto_fix_document(
     for i, cue in enumerate(cleaned_cues):
         next_start = cleaned_cues[i + 1].start_ms if i + 1 < len(cleaned_cues) else None
         max_allowed_end = (next_start - cfg.min_gap_ms) if next_start is not None else None
+        max_cue_dur = max_linger_duration_ms(cue.plain_text, cfg)
 
-        # Clamp maximum duration
-        if cue.duration_ms > cfg.max_duration_ms:
-            cue.end_ms = cue.start_ms + cfg.max_duration_ms
+        # Clamp maximum duration (dynamic per text length so short phrases never linger across silence)
+        if cue.duration_ms > max_cue_dur:
+            cue.end_ms = cue.start_ms + max_cue_dur
 
         # Expand minimum duration when room exists
         if cue.duration_ms < cfg.min_duration_ms:
@@ -283,7 +298,7 @@ def auto_fix_document(
         # Gently extend end time into free gap to relieve high CPS
         if cue.cps > cfg.max_cps and cfg.max_cps > 0:
             chars = len(cue.plain_text.replace("\n", "").strip())
-            ideal_dur = min(cfg.max_duration_ms, int((chars / cfg.max_cps) * 1000) + 50)
+            ideal_dur = min(max_cue_dur, int((chars / cfg.max_cps) * 1000) + 50)
             target_end = cue.start_ms + ideal_dur
             if max_allowed_end is not None:
                 cue.end_ms = max(cue.end_ms, min(target_end, max_allowed_end))
