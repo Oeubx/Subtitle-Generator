@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -239,6 +240,7 @@ class AddView(QWidget):
         self.quality_combo.addItem("Fast", "fast")
         self.quality_combo.addItem("Balanced (Recommended)", "balanced")
         self.quality_combo.addItem("Best Accuracy", "best")
+        self.quality_combo.addItem("Ultra / Noisy Movies (large-v3-turbo)", "ultra")
         self.quality_combo.setCurrentIndex(1)
         self.quality_combo.currentIndexChanged.connect(self._on_quality_changed)
         q_row.addWidget(self.quality_combo)
@@ -270,6 +272,24 @@ class AddView(QWidget):
         self.cpu_warning_lbl.setProperty("role", "muted")
         self.cpu_warning_lbl.setVisible(False)
         s3_lay.addWidget(self.cpu_warning_lbl)
+
+        # Dialogue recall options for movies / HDTS / noisy audio
+        audio_opts_row = QHBoxLayout()
+        audio_opts_row.setSpacing(16)
+        self.boost_dialogue_cb = QCheckBox("Boost quiet / movie dialogue")
+        self.boost_dialogue_cb.setChecked(True)
+        self.boost_dialogue_cb.setToolTip(
+            "Filters low rumble and gently lifts quiet speech so Whisper captures more lines."
+        )
+        self.disable_vad_cb = QCheckBox("Capture all audio (disable silence filter for noisy/HDTS rips)")
+        self.disable_vad_cb.setChecked(False)
+        self.disable_vad_cb.setToolTip(
+            "Turns off silence filtering so even very quiet or music-backed lines are transcribed."
+        )
+        audio_opts_row.addWidget(self.boost_dialogue_cb)
+        audio_opts_row.addWidget(self.disable_vad_cb)
+        audio_opts_row.addStretch(1)
+        s3_lay.addLayout(audio_opts_row)
 
         # Video Editing quick options (hidden in Movie mode for zero clutter)
         self.editor_options_box = QWidget()
@@ -347,9 +367,14 @@ class AddView(QWidget):
         self.live_enable_cb.setChecked(True)
         self.live_enable_cb.toggled.connect(self._on_live_enable_toggled)
 
+        self.live_autoscroll_cb = QCheckBox("Auto-scroll")
+        self.live_autoscroll_cb.setChecked(True)
+        self.live_autoscroll_cb.toggled.connect(self._on_autoscroll_toggled)
+
         live_hdr.addWidget(self.live_toggle_btn)
         live_hdr.addWidget(self.live_count_lbl)
         live_hdr.addStretch(1)
+        live_hdr.addWidget(self.live_autoscroll_cb)
         live_hdr.addWidget(self.live_enable_cb)
         live_lay.addLayout(live_hdr)
 
@@ -592,10 +617,22 @@ class AddView(QWidget):
         self.live_preview_body.setVisible(self._live_expanded)
         arrow = "▾" if self._live_expanded else "▸"
         self.live_toggle_btn.setText(f"{arrow} Live Transcript Preview")
+        if self._live_expanded and self.live_autoscroll_cb.isChecked():
+            self._scroll_live_to_bottom()
 
     def _on_live_enable_toggled(self, checked: bool) -> None:
         if self._settings is not None:
             self._settings.live_transcript_enabled = bool(checked)
+
+    def _on_autoscroll_toggled(self, checked: bool) -> None:
+        if checked:
+            self._scroll_live_to_bottom()
+
+    def _scroll_live_to_bottom(self) -> None:
+        self.live_text_edit.moveCursor(QTextCursor.MoveOperation.End)
+        self.live_text_edit.ensureCursorVisible()
+        scrollbar = self.live_text_edit.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
 
     def _on_live_cue(self, cue: SubtitleCue) -> None:
         self._live_cue_count += 1
@@ -610,10 +647,12 @@ class AddView(QWidget):
         if not single_line:
             return
         scrollbar = self.live_text_edit.verticalScrollBar()
-        at_bottom = scrollbar.value() >= max(0, scrollbar.maximum() - 12)
+        prev_scroll = scrollbar.value()
         self.live_text_edit.appendPlainText(f"[{ts}]  {single_line}")
-        if at_bottom:
-            scrollbar.setValue(scrollbar.maximum())
+        if self.live_autoscroll_cb.isChecked():
+            self._scroll_live_to_bottom()
+        else:
+            scrollbar.setValue(prev_scroll)
 
     def _selected_target_languages(self) -> list[tuple[str, str]]:
         if not self.rb_translate.isChecked():
@@ -681,6 +720,8 @@ class AddView(QWidget):
             source_language=src_lang,
             quality=str(self.quality_combo.currentData() or "balanced"),
             cpu_usage=str(self.cpu_usage_combo.currentData() or "medium"),
+            vad_filter=not self.disable_vad_cb.isChecked(),
+            boost_dialogue=self.boost_dialogue_cb.isChecked(),
             subtitle_mode=self._mode,
             style=style,
         )

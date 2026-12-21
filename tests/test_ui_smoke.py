@@ -263,11 +263,20 @@ def test_add_view_cpu_warning_live_transcript_preview_and_cancel_blocker(
     add_view._on_live_cue(SubtitleCue(1, 65_000, 67_000, "Watch out!"))
     assert "1 line" in add_view.live_count_lbl.text()
     assert "[00:01:05]  Watch out!" in add_view.live_text_edit.toPlainText()
+    assert add_view.live_autoscroll_cb.isChecked() is True
+    assert add_view.boost_dialogue_cb.isChecked() is True
+    assert add_view.disable_vad_cb.isChecked() is False
+
+    # Auto-scroll keeps the scrollbar pinned at the bottom as many lines arrive
+    for idx in range(2, 30):
+        add_view._on_live_cue(SubtitleCue(idx, idx * 2_000, idx * 2_000 + 1_500, f"Line {idx}"))
+    sb = add_view.live_text_edit.verticalScrollBar()
+    assert sb.value() == sb.maximum()
 
     # Turning off live view stops text insertion while keeping count accurate
     add_view.live_enable_cb.setChecked(False)
-    add_view._on_live_cue(SubtitleCue(2, 70_000, 72_000, "Hidden while disabled"))
-    assert "2 lines" in add_view.live_count_lbl.text()
+    add_view._on_live_cue(SubtitleCue(30, 70_000, 72_000, "Hidden while disabled"))
+    assert "30 lines" in add_view.live_count_lbl.text()
     assert "Hidden while disabled" not in add_view.live_text_edit.toPlainText()
 
     # 3. Cancel confirmation guard blocks accidental click ('No') and proceeds on 'Yes'
