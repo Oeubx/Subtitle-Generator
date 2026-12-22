@@ -147,6 +147,14 @@ QMainWindow, QDialog, QWidget {
     color: #111111;
 }
 
+QToolTip {
+    background-color: #111111;
+    color: #FFFFFF;
+    border: 1px solid #333333;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+
 #topNavBar {
     background-color: #FFFFFF;
     border-bottom: 1px solid #DCDCDC;
@@ -315,6 +323,14 @@ DARK_THEME_QSS = (
 QMainWindow, QDialog, QWidget {
     background-color: #111111;
     color: #F2F2F2;
+}
+
+QToolTip {
+    background-color: #F2F2F2;
+    color: #111111;
+    border: 1px solid #CCCCCC;
+    border-radius: 6px;
+    padding: 6px 10px;
 }
 
 #topNavBar {

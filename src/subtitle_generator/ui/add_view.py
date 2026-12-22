@@ -70,6 +70,29 @@ class _ModeCardFrame(QFrame):
         super().mousePressEvent(event)
 
 
+class _InfoBadgeButton(QPushButton):
+    """Compact '?' info button that shows its description immediately on hover or click."""
+
+    def __init__(self, info_text: str, parent: QWidget | None = None) -> None:
+        super().__init__("?", parent)
+        self._info_text = info_text
+        self.setProperty("infoBadge", True)
+        self.setToolTip(info_text)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.clicked.connect(self._show_info_tooltip)
+
+    def _show_info_tooltip(self) -> None:
+        QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()), self._info_text, self)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._show_info_tooltip()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+
 class AddView(QWidget):
     """Dual-audience ADD screen serving basic movie watchers and video editors."""
 
@@ -548,16 +571,7 @@ class AddView(QWidget):
         self._on_language_tier_changed()
 
     def _make_info_btn(self, tooltip_text: str) -> QPushButton:
-        btn = QPushButton("?")
-        btn.setProperty("infoBadge", True)
-        btn.setToolTip(tooltip_text)
-        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn.clicked.connect(
-            lambda _=False, b=btn, t=tooltip_text: QToolTip.showText(
-                b.mapToGlobal(b.rect().bottomLeft()), t, b
-            )
-        )
-        return btn
+        return _InfoBadgeButton(tooltip_text, self)
 
     def _toggle_more_options(self) -> None:
         self._more_options_expanded = not self._more_options_expanded

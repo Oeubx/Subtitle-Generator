@@ -10,7 +10,7 @@ from subtitle_generator.core.srt_model import load_subtitle
 from subtitle_generator.ui.main_window import MainWindow
 
 
-def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path) -> None:
+def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path, monkeypatch) -> None:
     store = SettingsStore(config_path=tmp_path / "settings.json")
     settings = store.load()
     settings.first_run_completed = True
@@ -82,13 +82,26 @@ def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path) -
     assert win.add_view.boost_dialogue_cb.isChecked() is False
     assert "Default: Off" in win.add_view.more_options_btn.text()
 
-    # Theme QSS includes green-check SVG indicator and bounded combobox-popup
+    # Theme QSS includes green-check SVG indicator, QToolTip styling, and bounded combobox-popup
     from subtitle_generator.ui.theme import get_theme_qss
 
     for mode_theme in ("light", "dark"):
         qss = get_theme_qss(mode_theme)
         assert "combobox-popup: 0" in qss
         assert "check_green_" in qss
+        assert "QToolTip" in qss
+
+    # _InfoBadgeButton shows tooltip immediately on hover enterEvent
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QEnterEvent
+    from PySide6.QtWidgets import QToolTip
+
+    shown_tips: list[str] = []
+    monkeypatch.setattr(QToolTip, "showText", lambda _pos, text, _w=None: shown_tips.append(text))
+    info_btn = win.add_view._make_info_btn("Test hover description")
+    ev = QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5))
+    info_btn.enterEvent(ev)
+    assert shown_tips == ["Test hover description"]
 
 
 def test_edit_view_bond_paper_autofix_undo_and_ass_style(qtbot, tmp_path: Path) -> None:
