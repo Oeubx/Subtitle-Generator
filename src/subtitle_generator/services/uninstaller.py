@@ -47,6 +47,7 @@ class UninstallPlan:
     targets: list[UninstallTarget] = field(default_factory=list)
     total_bytes: int = 0
     models_bytes: int = 0
+    app_runtime_bytes: int = 0
     is_frozen: bool = False
 
 
@@ -229,14 +230,16 @@ def inspect_uninstall_targets(
             )
         )
 
+    app_runtime_bytes = 0
     if frozen:
         bundle_dir = exe_path.resolve().parent
+        app_runtime_bytes = _compute_size(bundle_dir)
         targets.append(
             UninstallTarget(
                 category="runtime",
                 label="Standalone Application Bundle",
                 path=bundle_dir,
-                size_bytes=_compute_size(bundle_dir),
+                size_bytes=app_runtime_bytes,
                 exists=bundle_dir.exists(),
                 optional=False,
                 default_selected=True,
@@ -244,6 +247,8 @@ def inspect_uninstall_targets(
             )
         )
     else:
+        src_pkg_dir = (proj_root / "src" / "subtitle_generator").resolve()
+        app_runtime_bytes = _compute_size(src_pkg_dir)
         venv_dir = (proj_root / ".venv").resolve()
         targets.append(
             UninstallTarget(
@@ -263,6 +268,7 @@ def inspect_uninstall_targets(
         targets=targets,
         total_bytes=total,
         models_bytes=models_size,
+        app_runtime_bytes=app_runtime_bytes,
         is_frozen=frozen,
     )
 

@@ -84,6 +84,36 @@ class OfflineTranslationService:
 
         argos_package.install_from_path(p)
 
+    def list_installed_packages(self) -> list[tuple[str, str, str]]:
+        """Return installed Argos (from_code, to_code, display_label) tuples."""
+        try:
+            import argostranslate.package as argos_package
+
+            pkgs = argos_package.get_installed_packages()
+            return [
+                (
+                    str(pkg.from_code),
+                    str(pkg.to_code),
+                    f"{pkg.from_name} ({pkg.from_code}) → {pkg.to_name} ({pkg.to_code})",
+                )
+                for pkg in pkgs
+            ]
+        except Exception:
+            return []
+
+    def uninstall_package(self, from_code: str, to_code: str) -> bool:
+        """Uninstall an Argos language pack by language pair codes."""
+        try:
+            import argostranslate.package as argos_package
+
+            for pkg in argos_package.get_installed_packages():
+                if pkg.from_code == from_code and pkg.to_code == to_code:
+                    argos_package.uninstall(pkg)
+                    return True
+            return False
+        except Exception:
+            return False
+
     def list_downloadable_packages(self) -> list[LanguagePair]:
         """Fetch the online Argos package index (only called when user explicitly opens Download)."""
         import argostranslate.package as argos_package
