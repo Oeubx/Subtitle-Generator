@@ -5,9 +5,35 @@ Update these constants when publishing the repository or adding creator links.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from subtitle_generator import __version__
+
+
+def load_env_map(env_path: Path | None = None) -> dict[str, str]:
+    """Load key=value pairs from a local .env file without external dependencies."""
+    target = env_path or (Path(__file__).resolve().parents[3] / ".env")
+    values: dict[str, str] = {}
+    if target.exists() and target.is_file():
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                values[key] = val
+    return values
+
+
+_ENV = load_env_map()
+
+
+def _cfg(key: str, default: str) -> str:
+    return os.environ.get(key) or _ENV.get(key) or default
 
 
 @dataclass(frozen=True)
@@ -24,21 +50,22 @@ APP_TAGLINE = (
     "styling, and translating subtitles for VLC Media Player and video editors."
 )
 
-REPOSITORY_URL = "https://github.com/your-username/Subtitle-Generator"
+REPOSITORY_URL = _cfg("SG_REPOSITORY_URL", "https://github.com/your-username/Subtitle-Generator")
 REPOSITORY_LABEL = "GitHub Repository (Placeholder)"
 
-CREATOR_NAME = "Creator Name (Placeholder)"
-CREATOR_BIO = (
+CREATOR_NAME = _cfg("SG_CREATOR_NAME", "Creator Name (Placeholder)")
+CREATOR_BIO = _cfg(
+    "SG_CREATOR_BIO",
     "Built for both movie watchers who want zero-hassle VLC subtitles and "
-    "video editors who need custom typography and frame-accurate timings."
+    "video editors who need custom typography and frame-accurate timings.",
 )
 
 CREATOR_SOCIALS: tuple[SocialLink, ...] = (
-    SocialLink(label="GitHub", url="https://github.com/your-username", handle="@your-username"),
-    SocialLink(label="Portfolio", url="https://your-portfolio.example.com", handle="your-portfolio.example.com"),
-    SocialLink(label="LinkedIn", url="https://linkedin.com/in/your-profile", handle="in/your-profile"),
-    SocialLink(label="X / Twitter", url="https://x.com/your-handle", handle="@your-handle"),
-    SocialLink(label="Email", url="mailto:hello@example.com", handle="hello@example.com"),
+    SocialLink(label="GitHub", url=_cfg("SG_SOCIAL_GITHUB", "https://github.com/your-username"), handle="@your-username"),
+    SocialLink(label="Portfolio", url=_cfg("SG_SOCIAL_PORTFOLIO", "https://your-portfolio.example.com"), handle="your-portfolio.example.com"),
+    SocialLink(label="LinkedIn", url=_cfg("SG_SOCIAL_LINKEDIN", "https://linkedin.com/in/your-profile"), handle="in/your-profile"),
+    SocialLink(label="X / Twitter", url=_cfg("SG_SOCIAL_X", "https://x.com/your-handle"), handle="@your-handle"),
+    SocialLink(label="Email", url=_cfg("SG_SOCIAL_EMAIL", "mailto:hello@example.com"), handle="hello@example.com"),
 )
 
 TECH_CREDITS: tuple[str, ...] = (
@@ -64,4 +91,7 @@ LATEST_UPDATE_NOTES: tuple[str, ...] = (
     "UI/UX polish across HOME, ADD, EDIT, and ABOUT with bounded dropdowns and green-check indicators.",
 )
 GOOGLE_DRIVE_EXE_LABEL = "Download Standalone .exe (Google Drive)"
-GOOGLE_DRIVE_EXE_URL = "https://drive.google.com/drive/folders/your-google-drive-folder-placeholder"
+GOOGLE_DRIVE_EXE_URL = _cfg(
+    "SG_GOOGLE_DRIVE_EXE_URL",
+    "https://drive.google.com/drive/folders/your-google-drive-folder-placeholder",
+)
