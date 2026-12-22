@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QCursor, QTextCursor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -58,6 +60,16 @@ from subtitle_generator.ui.workers import TranscriptionWorker
 VIDEO_EXTENSIONS = {".mkv", ".mp4"}
 
 
+class _ModeCardFrame(QFrame):
+    """Clickable mode selector card."""
+
+    clicked = Signal()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 class AddView(QWidget):
     """Dual-audience ADD screen serving basic movie watchers and video editors."""
 
@@ -88,6 +100,7 @@ class AddView(QWidget):
         self._current_stage: str = ""
         self._current_stage_msg: str = ""
         self._live_expanded: bool = False
+        self._more_options_expanded: bool = False
         self._live_cue_count: int = 0
         self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
         self._spinner_idx: int = 0
@@ -110,11 +123,15 @@ class AddView(QWidget):
         mode_row.setSpacing(14)
 
         self.movie_card, self.movie_select_btn = self._build_mode_card(
+            icon="🎬",
+            badge_text=".SRT • VLC Ready",
             title="Movie Subtitles (For VLC & Watching)",
             desc="Simple, clean .srt subtitles that auto-load in VLC Media Player. Pick a movie and click Create.",
             mode_key="movie",
         )
         self.editor_card, self.editor_select_btn = self._build_mode_card(
+            icon="✂",
+            badge_text=".ASS • Styled Fonts",
             title="Video Editing (For Creators & Editors)",
             desc="Styled .ass subtitles with custom .ttf/.otf fonts, sizing, colors, outlines, placement & presets.",
             mode_key="editor",
@@ -184,6 +201,10 @@ class AddView(QWidget):
         ol_lay.setContentsMargins(24, 0, 0, 0)
         ol_lay.addWidget(QLabel("Spoken Language:"))
         self.orig_lang_combo = QComboBox()
+        orig_view = QListView()
+        orig_view.setMaximumHeight(260)
+        self.orig_lang_combo.setView(orig_view)
+        self.orig_lang_combo.setMaxVisibleItems(12)
         self.orig_lang_combo.addItem("Auto-Detect", "")
         for code, name in sorted(LANGUAGE_NAMES.items(), key=lambda x: x[1]):
             self.orig_lang_combo.addItem(f"{name} ({code})", code)
@@ -271,6 +292,10 @@ class AddView(QWidget):
         self.cpu_usage_combo.currentIndexChanged.connect(self._on_cpu_usage_changed)
         q_row.addWidget(self.cpu_usage_combo)
         q_row.addStretch(1)
+        self.more_options_btn = QPushButton("▸ More Options (Default: Off)")
+        self.more_options_btn.setProperty("compact", True)
+        self.more_options_btn.clicked.connect(self._toggle_more_options)
+        q_row.addWidget(self.more_options_btn)
         s3_lay.addLayout(q_row)
 
         self.cpu_warning_lbl = QLabel(
@@ -284,23 +309,50 @@ class AddView(QWidget):
         self.cpu_warning_lbl.setVisible(False)
         s3_lay.addWidget(self.cpu_warning_lbl)
 
+        # Collapsible More Options (Basic Default: Everything Off)
+        self.more_options_box = QFrame()
+        self.more_options_box.setProperty("subCard", True)
+        self.more_options_box.setVisible(False)
+        mo_lay = QVBoxLayout(self.more_options_box)
+        mo_lay.setContentsMargins(14, 12, 14, 12)
+        mo_lay.setSpacing(10)
+
+        mo_hdr = QHBoxLayout()
+        mo_note = QLabel("Basic Default: All extra processing options are turned OFF.")
+        mo_note.setProperty("role", "muted")
+        self.reset_more_options_btn = QPushButton("Reset to Default (All Off)")
+        self.reset_more_options_btn.setProperty("compact", True)
+        self.reset_more_options_btn.clicked.connect(self.reset_more_options_to_default)
+        mo_hdr.addWidget(mo_note, 1)
+        mo_hdr.addWidget(self.reset_more_options_btn)
+        mo_lay.addLayout(mo_hdr)
+
         # Dialogue recall options for movies / HDTS / noisy audio
         audio_opts_row = QHBoxLayout()
-        audio_opts_row.setSpacing(16)
+        audio_opts_row.setSpacing(8)
         self.boost_dialogue_cb = QCheckBox("Boost quiet / movie dialogue")
-        self.boost_dialogue_cb.setChecked(True)
-        self.boost_dialogue_cb.setToolTip(
-            "Filters low rumble and gently lifts quiet speech so Whisper captures more lines."
+        self.boost_dialogue_cb.setChecked(False)
+        self.boost_dialogue_cb.toggled.connect(self._update_more_options_label)
+        boost_info = self._make_info_btn(
+            "Boost quiet / movie dialogue:\n"
+            "Applies gentle voice-band normalization so whispered or quiet movie dialogue "
+            "is heard clearly even in action-heavy scenes."
         )
         self.disable_vad_cb = QCheckBox("Capture all audio (disable silence filter for noisy/HDTS rips)")
         self.disable_vad_cb.setChecked(False)
-        self.disable_vad_cb.setToolTip(
-            "Turns off silence filtering so even very quiet or music-backed lines are transcribed."
+        self.disable_vad_cb.toggled.connect(self._update_more_options_label)
+        vad_info = self._make_info_btn(
+            "Capture all audio:\n"
+            "Disables Whisper's silence filter (VAD). Useful for noisy/cam/HDTS rips "
+            "where background noise would otherwise hide quiet speech."
         )
         audio_opts_row.addWidget(self.boost_dialogue_cb)
+        audio_opts_row.addWidget(boost_info)
+        audio_opts_row.addSpacing(12)
         audio_opts_row.addWidget(self.disable_vad_cb)
+        audio_opts_row.addWidget(vad_info)
         audio_opts_row.addStretch(1)
-        s3_lay.addLayout(audio_opts_row)
+        mo_lay.addLayout(audio_opts_row)
 
         # Glossary & Recovery options
         gloss_row = QHBoxLayout()
@@ -308,23 +360,42 @@ class AddView(QWidget):
         self.glossary_edit = QLineEdit()
         self.glossary_edit.setPlaceholderText("Optional: e.g., Avengers, Thanos, Wakanda (auto-hints from filename)")
         self.glossary_edit.editingFinished.connect(self._on_glossary_edited)
+        self.glossary_edit.textChanged.connect(self._update_more_options_label)
+        gloss_info = self._make_info_btn(
+            "Names / Glossary hints:\n"
+            "Biases speech recognition toward specific character names, places, or jargon "
+            "(comma-separated) to prevent misheard proper nouns."
+        )
         gloss_row.addWidget(self.glossary_edit, 1)
-        s3_lay.addLayout(gloss_row)
+        gloss_row.addWidget(gloss_info)
+        mo_lay.addLayout(gloss_row)
 
         recovery_row = QHBoxLayout()
-        recovery_row.setSpacing(16)
+        recovery_row.setSpacing(8)
         self.recover_gaps_cb = QCheckBox("Recover missed quiet gaps")
-        self.recover_gaps_cb.setChecked(True)
-        self.recover_gaps_cb.setToolTip(
-            "Scans >= 3s uncovered gaps for voice-band energy and recovers missed dialogue."
+        self.recover_gaps_cb.setChecked(False)
+        self.recover_gaps_cb.toggled.connect(self._update_more_options_label)
+        gaps_info = self._make_info_btn(
+            "Recover missed quiet gaps:\n"
+            "Scans uncovered audio gaps (>= 3s) for voice-band energy and runs a targeted "
+            "second pass to catch missed quiet dialogue."
         )
         self.refine_uncertain_cb = QCheckBox("Double-check uncertain lines (Enhanced model required)")
         self.refine_uncertain_cb.setChecked(False)
         self.refine_uncertain_cb.setEnabled(False)
+        self.refine_uncertain_cb.toggled.connect(self._update_more_options_label)
+        refine_info = self._make_info_btn(
+            "Double-check uncertain lines:\n"
+            "Re-runs low-confidence cues using an installed Enhanced model "
+            "(medium / large-v3-turbo / large-v3) for cleaner phrasing."
+        )
         recovery_row.addWidget(self.recover_gaps_cb)
+        recovery_row.addWidget(gaps_info)
+        recovery_row.addSpacing(12)
         recovery_row.addWidget(self.refine_uncertain_cb)
+        recovery_row.addWidget(refine_info)
         recovery_row.addStretch(1)
-        s3_lay.addLayout(recovery_row)
+        mo_lay.addLayout(recovery_row)
 
         # Video Editing quick options (hidden in Movie mode for zero clutter)
         self.editor_options_box = QWidget()
@@ -343,13 +414,33 @@ class AddView(QWidget):
         self.upload_font_btn.clicked.connect(self._upload_custom_font)
         self.custom_font_lbl = QLabel("Using preset font")
         self.custom_font_lbl.setProperty("role", "muted")
+        preset_info = self._make_info_btn(
+            "Style Preset & Custom Font:\n"
+            "Applies an .ass subtitle visual preset and optional .ttf/.otf font "
+            "when generating Video Editing subtitles."
+        )
         preset_row.addWidget(self.upload_font_btn)
         preset_row.addWidget(self.custom_font_lbl, 1)
+        preset_row.addWidget(preset_info)
         eo_lay.addLayout(preset_row)
 
+        also_row = QHBoxLayout()
+        also_row.setSpacing(8)
         self.also_srt_cb = QCheckBox("Also export a companion plain .srt file (for Premiere / CapCut)")
-        eo_lay.addWidget(self.also_srt_cb)
-        s3_lay.addWidget(self.editor_options_box)
+        self.also_srt_cb.setChecked(False)
+        self.also_srt_cb.toggled.connect(self._update_more_options_label)
+        also_info = self._make_info_btn(
+            "Companion .srt export:\n"
+            "Saves a plain .srt file alongside the styled .ass file for editors "
+            "that prefer importing unstyled captions."
+        )
+        also_row.addWidget(self.also_srt_cb)
+        also_row.addWidget(also_info)
+        also_row.addStretch(1)
+        eo_lay.addLayout(also_row)
+        mo_lay.addWidget(self.editor_options_box)
+
+        s3_lay.addWidget(self.more_options_box)
 
         # Progress & Live ETA Area (placed above Create / Cancel buttons)
         self.progress_bar = QProgressBar()
@@ -456,16 +547,85 @@ class AddView(QWidget):
         self.set_mode("movie")
         self._on_language_tier_changed()
 
-    def _build_mode_card(self, *, title: str, desc: str, mode_key: str) -> tuple[QFrame, QPushButton]:
-        card = QFrame()
+    def _make_info_btn(self, tooltip_text: str) -> QPushButton:
+        btn = QPushButton("?")
+        btn.setProperty("infoBadge", True)
+        btn.setToolTip(tooltip_text)
+        btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn.clicked.connect(
+            lambda _=False, b=btn, t=tooltip_text: QToolTip.showText(
+                b.mapToGlobal(b.rect().bottomLeft()), t, b
+            )
+        )
+        return btn
+
+    def _toggle_more_options(self) -> None:
+        self._more_options_expanded = not self._more_options_expanded
+        self.more_options_box.setVisible(self._more_options_expanded)
+        self._update_more_options_label()
+
+    def _update_more_options_label(self) -> None:
+        active = sum(
+            [
+                int(self.boost_dialogue_cb.isChecked()),
+                int(self.disable_vad_cb.isChecked()),
+                int(self.recover_gaps_cb.isChecked()),
+                int(self.refine_uncertain_cb.isChecked()),
+                int(bool(self.glossary_edit.text().strip())),
+                int(self.also_srt_cb.isChecked()),
+            ]
+        )
+        arrow = "▾" if self._more_options_expanded else "▸"
+        suffix = f"({active} Active)" if active > 0 else "(Default: Off)"
+        self.more_options_btn.setText(f"{arrow} More Options {suffix}")
+
+    def reset_more_options_to_default(self) -> None:
+        """Reset all More Options controls to Basic Default (everything off)."""
+        self.boost_dialogue_cb.setChecked(False)
+        self.disable_vad_cb.setChecked(False)
+        self.recover_gaps_cb.setChecked(False)
+        self.refine_uncertain_cb.setChecked(False)
+        self.glossary_edit.clear()
+        self.also_srt_cb.setChecked(False)
+        self._update_more_options_label()
+
+    def _build_mode_card(
+        self,
+        *,
+        icon: str,
+        badge_text: str,
+        title: str,
+        desc: str,
+        mode_key: str,
+    ) -> tuple[_ModeCardFrame, QPushButton]:
+        card = _ModeCardFrame()
         card.setProperty("modeCard", True)
         card.setProperty("modeSelected", False)
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 14, 16, 14)
+        card.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        card.clicked.connect(lambda: self.set_mode(mode_key))
+
+        outer_lay = QHBoxLayout(card)
+        outer_lay.setContentsMargins(16, 14, 16, 14)
+        outer_lay.setSpacing(14)
+
+        icon_lbl = QLabel(icon)
+        icon_lbl.setFixedSize(44, 44)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setProperty("badge", "pill")
+        outer_lay.addWidget(icon_lbl, alignment=Qt.AlignmentFlag.AlignTop)
+
+        lay = QVBoxLayout()
         lay.setSpacing(6)
 
+        hdr = QHBoxLayout()
         t_lbl = QLabel(title)
         t_lbl.setProperty("role", "subtitle")
+        fmt_pill = QLabel(badge_text)
+        fmt_pill.setProperty("badge", "pill")
+        hdr.addWidget(t_lbl)
+        hdr.addWidget(fmt_pill)
+        hdr.addStretch(1)
+
         d_lbl = QLabel(desc)
         d_lbl.setWordWrap(True)
         d_lbl.setProperty("role", "muted")
@@ -473,9 +633,10 @@ class AddView(QWidget):
         btn.setProperty("compact", True)
         btn.clicked.connect(lambda: self.set_mode(mode_key))
 
-        lay.addWidget(t_lbl)
+        lay.addLayout(hdr)
         lay.addWidget(d_lbl, 1)
         lay.addWidget(btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        outer_lay.addLayout(lay, 1)
         return card, btn
 
     def set_mode(self, mode: str) -> None:

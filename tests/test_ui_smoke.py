@@ -60,12 +60,35 @@ def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path) -
     win.about_nav_btn.click()
     assert win.stack.currentWidget() is win.about_view
 
-    # ADD view Movie vs Video Editing mode toggle
+    # ADD view Movie vs Video Editing mode toggle & More Options (Basic Default: All Off)
     win.add_nav_btn.click()
     assert win.stack.currentWidget() is win.add_view
+    assert win.add_view.more_options_box.isHidden() is True
+    assert win.add_view.boost_dialogue_cb.isChecked() is False
+    assert win.add_view.disable_vad_cb.isChecked() is False
+    assert win.add_view.recover_gaps_cb.isChecked() is False
+    assert win.add_view.refine_uncertain_cb.isChecked() is False
+    assert win.add_view.also_srt_cb.isChecked() is False
+    assert "Default: Off" in win.add_view.more_options_btn.text()
+
+    win.add_view.more_options_btn.click()
+    assert win.add_view.more_options_box.isHidden() is False
     assert win.add_view.editor_options_box.isHidden() is True
     win.add_view.set_mode("editor")
     assert win.add_view.editor_options_box.isHidden() is False
+    win.add_view.boost_dialogue_cb.setChecked(True)
+    assert "1 Active" in win.add_view.more_options_btn.text()
+    win.add_view.reset_more_options_to_default()
+    assert win.add_view.boost_dialogue_cb.isChecked() is False
+    assert "Default: Off" in win.add_view.more_options_btn.text()
+
+    # Theme QSS includes green-check SVG indicator and bounded combobox-popup
+    from subtitle_generator.ui.theme import get_theme_qss
+
+    for mode_theme in ("light", "dark"):
+        qss = get_theme_qss(mode_theme)
+        assert "combobox-popup: 0" in qss
+        assert "check_green_" in qss
 
 
 def test_edit_view_bond_paper_autofix_undo_and_ass_style(qtbot, tmp_path: Path) -> None:
@@ -316,7 +339,7 @@ def test_add_view_cpu_warning_live_transcript_preview_and_cancel_blocker(
     assert "1 line" in add_view.live_count_lbl.text()
     assert "[00:01:05]  Watch out!" in add_view.live_text_edit.toPlainText()
     assert add_view.live_autoscroll_cb.isChecked() is True
-    assert add_view.boost_dialogue_cb.isChecked() is True
+    assert add_view.boost_dialogue_cb.isChecked() is False
     assert add_view.disable_vad_cb.isChecked() is False
 
     # Auto-scroll keeps the scrollbar pinned at the bottom as many lines arrive
