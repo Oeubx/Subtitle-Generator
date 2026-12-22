@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -149,7 +150,10 @@ class EditView(QWidget):
         root.setSpacing(10)
 
         # --- Top Editor Action Bar ---
-        top_bar = QHBoxLayout()
+        top_card = QFrame()
+        top_card.setProperty("card", True)
+        top_bar = QHBoxLayout(top_card)
+        top_bar.setContentsMargins(12, 8, 12, 8)
         top_bar.setSpacing(8)
 
         load_btn = QPushButton("Load .srt / .ass")
@@ -196,16 +200,18 @@ class EditView(QWidget):
 
         top_bar.addWidget(load_btn)
         top_bar.addWidget(self.mode_combo)
+        top_bar.addWidget(self._make_vsep())
         top_bar.addWidget(self.check_fix_btn)
         top_bar.addWidget(self.issues_pill)
+        top_bar.addWidget(self.uncertain_btn)
+        top_bar.addWidget(self._make_vsep())
         top_bar.addWidget(shift_btn)
         top_bar.addWidget(replace_btn)
-        top_bar.addWidget(self.uncertain_btn)
         top_bar.addWidget(self.undo_btn)
         top_bar.addWidget(self.redo_btn)
         top_bar.addStretch(1)
         top_bar.addWidget(self.file_lbl)
-        root.addLayout(top_bar)
+        root.addWidget(top_card)
 
         # --- Main Splitter: Left Bond Paper | Right Zoom-In Inspector ---
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -253,7 +259,29 @@ class EditView(QWidget):
 
         self.set_preview_aspect_ratio("16:9")
         self._render_bond_paper()
+        self._sync_cue_action_states()
         self._update_style_preview()
+
+    @staticmethod
+    def _make_vsep() -> QFrame:
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setFrameShadow(QFrame.Shadow.Sunken)
+        return sep
+
+    def _sync_cue_action_states(self) -> None:
+        has_cues = bool(self.document.cues)
+        for widget in (
+            self.save_btn,
+            self.retranscript_btn,
+            self.split_btn,
+            self.merge_btn,
+            self.del_btn,
+            self.start_edit,
+            self.end_edit,
+            self.cue_text_edit,
+        ):
+            widget.setEnabled(has_cues)
 
     # ------------------------------------------------------------------
     # Right Pane Builders
@@ -372,20 +400,20 @@ class EditView(QWidget):
         add_btn = QPushButton("+ Add")
         add_btn.setProperty("compact", True)
         add_btn.clicked.connect(self.add_cue_after_selected)
-        split_btn = QPushButton("Split")
-        split_btn.setProperty("compact", True)
-        split_btn.clicked.connect(self.split_selected_cue)
-        merge_btn = QPushButton("Merge Next")
-        merge_btn.setProperty("compact", True)
-        merge_btn.clicked.connect(self.merge_with_next_cue)
-        del_btn = QPushButton("Delete")
-        del_btn.setProperty("accent", "danger")
-        del_btn.setProperty("compact", True)
-        del_btn.clicked.connect(self.delete_selected_cue)
+        self.split_btn = QPushButton("Split")
+        self.split_btn.setProperty("compact", True)
+        self.split_btn.clicked.connect(self.split_selected_cue)
+        self.merge_btn = QPushButton("Merge Next")
+        self.merge_btn.setProperty("compact", True)
+        self.merge_btn.clicked.connect(self.merge_with_next_cue)
+        self.del_btn = QPushButton("Delete")
+        self.del_btn.setProperty("accent", "danger")
+        self.del_btn.setProperty("compact", True)
+        self.del_btn.clicked.connect(self.delete_selected_cue)
         row3.addWidget(add_btn)
-        row3.addWidget(split_btn)
-        row3.addWidget(merge_btn)
-        row3.addWidget(del_btn)
+        row3.addWidget(self.split_btn)
+        row3.addWidget(self.merge_btn)
+        row3.addWidget(self.del_btn)
         lay.addLayout(row3)
 
         self.vlc_btn = QPushButton("Open in VLC")
@@ -441,6 +469,11 @@ class EditView(QWidget):
         # Font Family + Upload .ttf/.otf
         font_row = QHBoxLayout()
         self.font_combo = QComboBox()
+        font_view = QListView()
+        font_view.setMaximumHeight(260)
+        font_view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.font_combo.setView(font_view)
+        self.font_combo.setMaxVisibleItems(10)
         self.font_combo.addItems(sorted(QFontDatabase.families()))
         self.font_combo.currentTextChanged.connect(self._on_style_control_changed)
         upload_btn = QPushButton("Upload .ttf/.otf")
@@ -598,6 +631,7 @@ class EditView(QWidget):
 
         self.file_lbl.setText(doc.source_path.name if doc.source_path else "Untitled")
         self._sync_undo_buttons()
+        self._sync_cue_action_states()
         self._refresh_consistency()
         self._render_bond_paper()
         self._sync_inspector_from_selection()

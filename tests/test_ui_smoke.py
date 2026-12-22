@@ -139,8 +139,11 @@ def test_edit_view_bond_paper_autofix_undo_and_ass_style(qtbot, tmp_path: Path) 
     reloaded = load_subtitle(saved_path)
     assert reloaded.mode == "editor"
     assert reloaded.style.font_size == 60
-    # Verify Check && Fix escaped ampersand and active ratio state
+    # Verify Check && Fix escaped ampersand, bounded font dropdown, and active ratio state
     assert "&&" in win.edit_view.check_fix_btn.text()
+    assert win.edit_view.font_combo.maxVisibleItems() <= 10
+    assert win.edit_view.font_combo.view().maximumHeight() <= 260
+    assert win.edit_view.save_btn.isEnabled() is True
     assert win.edit_view.ratio_9_16_btn.isChecked() is True
     assert win.edit_view.ratio_16_9_btn.isChecked() is False
 
