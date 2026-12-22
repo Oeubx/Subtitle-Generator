@@ -1,4 +1,4 @@
-"""HOME screen: Folder references bar, latest 3 recent subtitle files, and MORE / VIEW ALL button."""
+"""HOME screen: Distinguished folder cards, recent subtitle files, and read-only Offline Models & Packages catalog."""
 
 from __future__ import annotations
 
@@ -10,54 +10,100 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from subtitle_generator.core.model_catalog import ModelSpec, list_model_specs
 from subtitle_generator.core.settings import AppSettings, RecentSubtitleEntry
+from subtitle_generator.services.hardware import detect_hardware
+from subtitle_generator.services.model_manager import ModelManager
+from subtitle_generator.services.model_validation import validate_model_for_device
+from subtitle_generator.services.system_probe import probe_system
+from subtitle_generator.services.translator import OfflineTranslationService
 
 
 class HomeView(QWidget):
-    """Minimalist Home screen displaying up to the latest 3 subtitle files plus MORE."""
+    """Minimalist Home screen displaying distinguished folders, latest 3 subtitles, MORE, and read-only models."""
 
     open_subtitle_requested = Signal(str)
     open_in_vlc_requested = Signal(str, str)  # (video_path, subtitle_path)
     view_all_requested = Signal()
     go_add_requested = Signal()
     configure_folders_requested = Signal()
+    manage_models_in_about_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 22)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        root = QVBoxLayout(inner)
+        root.setContentsMargins(28, 22, 28, 28)
         root.setSpacing(18)
 
-        # Folder Reference Bar
+        # Distinguished Folder Reference Bar
         folder_card = QFrame()
         folder_card.setProperty("card", True)
         f_layout = QHBoxLayout(folder_card)
-        f_layout.setContentsMargins(14, 10, 14, 10)
-        f_layout.setSpacing(16)
+        f_layout.setContentsMargins(14, 12, 14, 12)
+        f_layout.setSpacing(12)
 
-        self.video_folder_lbl = QLabel("Video Folder: Not set")
-        self.video_folder_lbl.setProperty("role", "muted")
-        self.output_folder_lbl = QLabel("Output: Next to Video (VLC Auto-Load)")
-        self.output_folder_lbl.setProperty("role", "muted")
+        # Video Source Sub-Card
+        self.video_subcard = QFrame()
+        self.video_subcard.setProperty("subCard", True)
+        vs_lay = QVBoxLayout(self.video_subcard)
+        vs_lay.setContentsMargins(12, 8, 12, 8)
+        vs_lay.setSpacing(4)
+        vs_hdr = QHBoxLayout()
+        vs_badge = QLabel("VIDEO SOURCE")
+        vs_badge.setProperty("badge", "pill")
+        vs_hdr.addWidget(vs_badge)
+        vs_hdr.addStretch(1)
+        self.video_folder_lbl = QLabel("Not set")
+        self.video_folder_lbl.setProperty("role", "mono")
+        self.video_folder_lbl.setWordWrap(False)
+        vs_lay.addLayout(vs_hdr)
+        vs_lay.addWidget(self.video_folder_lbl)
+
+        # Subtitle Output Sub-Card
+        self.output_subcard = QFrame()
+        self.output_subcard.setProperty("subCard", True)
+        os_lay = QVBoxLayout(self.output_subcard)
+        os_lay.setContentsMargins(12, 8, 12, 8)
+        os_lay.setSpacing(4)
+        os_hdr = QHBoxLayout()
+        os_badge = QLabel("SUBTITLE OUTPUT")
+        os_badge.setProperty("badge", "pill")
+        self.auto_vlc_pill = QLabel("Auto-VLC")
+        self.auto_vlc_pill.setProperty("badge", "pill")
+        os_hdr.addWidget(os_badge)
+        os_hdr.addWidget(self.auto_vlc_pill)
+        os_hdr.addStretch(1)
+        self.output_folder_lbl = QLabel("Next to Video (VLC Auto-Load)")
+        self.output_folder_lbl.setProperty("role", "mono")
+        self.output_folder_lbl.setWordWrap(False)
+        os_lay.addLayout(os_hdr)
+        os_lay.addWidget(self.output_folder_lbl)
 
         change_folders_btn = QPushButton("Change Folders")
         change_folders_btn.setProperty("compact", True)
         change_folders_btn.clicked.connect(self.configure_folders_requested.emit)
 
-        f_layout.addWidget(self.video_folder_lbl, 1)
-        f_layout.addWidget(self.output_folder_lbl, 1)
-        f_layout.addWidget(change_folders_btn)
+        f_layout.addWidget(self.video_subcard, 1)
+        f_layout.addWidget(self.output_subcard, 1)
+        f_layout.addWidget(change_folders_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(folder_card)
 
-        # Header Row
+        # Recent Subtitle Files Header Row (shows All count)
         hdr = QHBoxLayout()
         title = QLabel("Recent Subtitle Files")
         title.setProperty("role", "title")
-        self.count_pill = QLabel("Latest 3")
+        self.count_pill = QLabel("All: 0")
         self.count_pill.setProperty("badge", "pill")
         new_btn = QPushButton("+ Create New Subtitles")
         new_btn.setProperty("accent", "primary")
@@ -74,13 +120,42 @@ class HomeView(QWidget):
         self.list_container.setSpacing(10)
         root.addLayout(self.list_container)
 
-        # MORE / VIEW ALL button
-        self.more_btn = QPushButton("MORE / VIEW ALL")
+        # MORE / VIEW ALL button (carries Latest 3 indicator)
+        self.more_btn = QPushButton("Showing Latest 3  •  MORE / VIEW ALL")
         self.more_btn.setMinimumHeight(38)
         self.more_btn.clicked.connect(self.view_all_requested.emit)
         root.addWidget(self.more_btn)
 
+        # Read-Only Offline Models & Packages Section
+        models_hdr = QHBoxLayout()
+        models_title_col = QVBoxLayout()
+        models_title_col.setSpacing(2)
+        models_title = QLabel("Offline Models & Packages")
+        models_title.setProperty("role", "title")
+        models_sub = QLabel(
+            "Available speech recognition models and offline translation packs. "
+            "Installations and removals are managed in ABOUT."
+        )
+        models_sub.setProperty("role", "muted")
+        models_sub.setWordWrap(True)
+        models_title_col.addWidget(models_title)
+        models_title_col.addWidget(models_sub)
+
+        self.manage_in_about_btn = QPushButton("Manage Installations in ABOUT →")
+        self.manage_in_about_btn.setProperty("compact", True)
+        self.manage_in_about_btn.clicked.connect(self.manage_models_in_about_requested.emit)
+
+        models_hdr.addLayout(models_title_col, 1)
+        models_hdr.addWidget(self.manage_in_about_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(models_hdr)
+
+        self.models_container = QVBoxLayout()
+        self.models_container.setSpacing(8)
+        root.addLayout(self.models_container)
+
         root.addStretch(1)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
 
     def refresh(self, settings: AppSettings) -> None:
         vdir = settings.video_source_dir or "Not set"
@@ -88,8 +163,11 @@ class HomeView(QWidget):
             odir = "Next to Video (VLC Auto-Load)"
         else:
             odir = settings.srt_output_dir or "Not set"
-        self.video_folder_lbl.setText(f"Video Folder: {vdir}")
-        self.output_folder_lbl.setText(f"Output: {odir}")
+        self.video_folder_lbl.setText(vdir)
+        self.video_folder_lbl.setToolTip(vdir)
+        self.output_folder_lbl.setText(odir)
+        self.output_folder_lbl.setToolTip(odir)
+        self.auto_vlc_pill.setVisible(bool(settings.save_next_to_video))
 
         while self.list_container.count():
             item = self.list_container.takeAt(0)
@@ -99,7 +177,8 @@ class HomeView(QWidget):
 
         total = len(settings.recent_subtitles)
         latest = settings.get_latest_recents(3)
-        self.more_btn.setText(f"MORE / VIEW ALL ({total})")
+        self.count_pill.setText(f"All: {total}")
+        self.more_btn.setText(f"Showing Latest {len(latest)} of {total}  •  MORE / VIEW ALL")
         self.more_btn.setVisible(total > 0)
 
         if not latest:
@@ -124,10 +203,132 @@ class HomeView(QWidget):
             ec_lay.addWidget(msg)
             ec_lay.addWidget(sub)
             self.list_container.addWidget(empty_card)
-            return
+        else:
+            for entry in latest:
+                self.list_container.addWidget(self._build_entry_card(entry))
 
-        for entry in latest:
-            self.list_container.addWidget(self._build_entry_card(entry))
+        self._refresh_models_catalog()
+
+    def _refresh_models_catalog(self) -> None:
+        while self.models_container.count():
+            item = self.models_container.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
+        mgr = ModelManager()
+        installed = mgr.installed_models()
+        profile = detect_hardware()
+        sys_info = probe_system(mgr.cache_dir)
+
+        for spec in list_model_specs():
+            is_inst = spec.name in installed
+            verdict = validate_model_for_device(spec, sys_info, profile, for_download=True)
+            if is_inst:
+                status_text = "Installed ✓"
+            elif verdict.is_blocked:
+                status_text = "Locked on Device"
+            elif spec.tier == "basic":
+                status_text = "Basic • Auto-Ready"
+            else:
+                status_text = "Optional • Not Installed"
+            self.models_container.addWidget(self._build_readonly_model_card(spec, status_text))
+
+        # Argos Offline Translation Packs overview card (read-only)
+        try:
+            langs = OfflineTranslationService().list_installed_languages()
+            lang_count = len(langs)
+        except Exception:
+            lang_count = 0
+        self.models_container.addWidget(self._build_argos_overview_card(lang_count))
+
+    def _build_readonly_model_card(self, spec: ModelSpec, status_text: str) -> QFrame:
+        card = QFrame()
+        card.setProperty("card", True)
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(12)
+
+        icon_lbl = QLabel(spec.icon or "⚖")
+        icon_lbl.setFixedSize(36, 36)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setProperty("badge", "pill")
+        lay.addWidget(icon_lbl)
+
+        col = QVBoxLayout()
+        col.setSpacing(3)
+
+        top = QHBoxLayout()
+        name_lbl = QLabel(spec.display_name or spec.name)
+        name_lbl.setProperty("role", "subtitle")
+        tier_pill = QLabel("Basic Default" if spec.tier == "basic" else "Enhanced")
+        tier_pill.setProperty("badge", "pill")
+        size_pill = QLabel(f"~{spec.download_mb} MB")
+        size_pill.setProperty("badge", "pill")
+        top.addWidget(name_lbl)
+        top.addWidget(tier_pill)
+        top.addWidget(size_pill)
+        top.addStretch(1)
+
+        desc_lbl = QLabel(spec.description)
+        desc_lbl.setWordWrap(True)
+        desc_lbl.setProperty("role", "muted")
+
+        purpose_lbl = QLabel(f"Purpose: {spec.purpose}")
+        purpose_lbl.setWordWrap(True)
+        purpose_lbl.setProperty("role", "muted")
+
+        col.addLayout(top)
+        col.addWidget(desc_lbl)
+        col.addWidget(purpose_lbl)
+        lay.addLayout(col, 1)
+
+        status_pill = QLabel(status_text)
+        status_pill.setProperty("badge", "pill")
+        lay.addWidget(status_pill, alignment=Qt.AlignmentFlag.AlignVCenter)
+        return card
+
+    def _build_argos_overview_card(self, lang_count: int) -> QFrame:
+        card = QFrame()
+        card.setProperty("card", True)
+        lay = QHBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(12)
+
+        icon_lbl = QLabel("🌐")
+        icon_lbl.setFixedSize(36, 36)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setProperty("badge", "pill")
+        lay.addWidget(icon_lbl)
+
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        top = QHBoxLayout()
+        name_lbl = QLabel("Argos Offline Translation Packs")
+        name_lbl.setProperty("role", "subtitle")
+        pkg_pill = QLabel(".argosmodel")
+        pkg_pill.setProperty("badge", "pill")
+        top.addWidget(name_lbl)
+        top.addWidget(pkg_pill)
+        top.addStretch(1)
+
+        desc_lbl = QLabel("Strictly offline multi-language subtitle translation powered by CTranslate2.")
+        desc_lbl.setWordWrap(True)
+        desc_lbl.setProperty("role", "muted")
+
+        purpose_lbl = QLabel("Purpose: Translate generated subtitles into other languages without internet.")
+        purpose_lbl.setWordWrap(True)
+        purpose_lbl.setProperty("role", "muted")
+
+        col.addLayout(top)
+        col.addWidget(desc_lbl)
+        col.addWidget(purpose_lbl)
+        lay.addLayout(col, 1)
+
+        status_pill = QLabel(f"{lang_count} Installed" if lang_count else "None Installed")
+        status_pill.setProperty("badge", "pill")
+        lay.addWidget(status_pill, alignment=Qt.AlignmentFlag.AlignVCenter)
+        return card
 
     def _build_entry_card(self, entry: RecentSubtitleEntry) -> QFrame:
         card = QFrame()

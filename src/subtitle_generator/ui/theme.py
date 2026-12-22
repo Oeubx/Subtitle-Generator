@@ -175,6 +175,12 @@ QFrame[card="true"] {
     border-radius: 8px;
 }
 
+QFrame[subCard="true"] {
+    background-color: #F7F7F7;
+    border: 1px solid #E2E2E2;
+    border-radius: 6px;
+}
+
 QFrame[modeCard="true"] {
     background-color: #FFFFFF;
     border: 2px solid #D4D4D4;
@@ -336,6 +342,12 @@ QFrame[card="true"] {
     background-color: #181818;
     border: 1px solid #2E2E2E;
     border-radius: 8px;
+}
+
+QFrame[subCard="true"] {
+    background-color: #121212;
+    border: 1px solid #2A2A2A;
+    border-radius: 6px;
 }
 
 QFrame[modeCard="true"] {

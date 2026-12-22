@@ -33,9 +33,18 @@ def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path) -
     assert win.settings.theme == "dark"
     assert store.load().theme == "dark"
 
-    # Home shows latest 3 & MORE / VIEW ALL (4)
+    # Home shows All count on header, Latest 3 & MORE / VIEW ALL, and read-only models linking to ABOUT
     assert win.home_nav_btn.text() == "HOME"
-    assert "(4)" in win.home_view.more_btn.text()
+    assert win.home_view.count_pill.text() == "All: 4"
+    assert "Latest 3" in win.home_view.more_btn.text()
+    assert "MORE / VIEW ALL" in win.home_view.more_btn.text()
+    assert win.home_view.models_container.count() >= 6
+    assert win.home_view.auto_vlc_pill.isHidden() is False
+
+    # Clicking Manage Installations in ABOUT switches to ABOUT
+    win.home_view.manage_in_about_btn.click()
+    assert win.stack.currentWidget() is win.about_view
+    win.home_nav_btn.click()
 
     # Clicking MORE switches top nav button to BACK TO HOME
     win.home_view.more_btn.click()

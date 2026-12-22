@@ -148,6 +148,7 @@ class MainWindow(QMainWindow):
         self.home_view.view_all_requested.connect(self.show_view_all)
         self.home_view.go_add_requested.connect(self.show_add)
         self.home_view.configure_folders_requested.connect(self.open_folder_setup)
+        self.home_view.manage_models_in_about_requested.connect(self.show_about)
 
         self.view_all_view.open_subtitle_requested.connect(self.open_subtitle_in_editor)
         self.view_all_view.open_in_vlc_requested.connect(self.open_in_vlc)
