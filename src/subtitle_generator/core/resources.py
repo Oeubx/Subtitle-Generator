@@ -137,3 +137,18 @@ def destroy_win32_icons(handles: tuple[int, int] | None) -> None:
                 user32.DestroyIcon(ctypes.c_void_p(h))
     except Exception:
         pass
+
+
+def get_asset_qss_url(filename: str) -> str:
+    """Return a forward-slash file path for Qt QSS url(...) in dev and frozen builds."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "subtitle_generator" / "assets" / filename)
+        candidates.append(Path(sys.executable).resolve().parent / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / filename)
+    for path in candidates:
+        if path.exists():
+            return path.resolve().as_posix()
+    return (Path(__file__).resolve().parent.parent / "assets" / filename).resolve().as_posix()

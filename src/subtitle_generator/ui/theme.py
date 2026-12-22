@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from subtitle_generator.core.resources import get_asset_qss_url
+
+_LIGHT_CHECK_URL = get_asset_qss_url("check_green_dark_bg.svg")
+_DARK_CHECK_URL = get_asset_qss_url("check_green_light_bg.svg")
+
 _SHARED_RULES = """
 * {
     font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif;
@@ -68,6 +73,21 @@ QPushButton[accent="danger"]:hover {
 QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     border-radius: 6px;
     padding: 6px 8px;
+}
+
+QComboBox {
+    combobox-popup: 0;
+}
+
+QPushButton[infoBadge="true"] {
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+    padding: 0px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
 }
 
 QProgressBar {
@@ -233,14 +253,15 @@ QComboBox QAbstractItemView {
     padding: 4px;
 }
 
-QCheckBox::indicator {
+QCheckBox::indicator, QListWidget::indicator {
     background-color: #FFFFFF;
     border: 1px solid #555555;
-    border-radius: 3px;
+    border-radius: 4px;
 }
-QCheckBox::indicator:checked {
+QCheckBox::indicator:checked, QListWidget::indicator:checked {
     background-color: #111111;
     border: 1px solid #111111;
+    image: url("__LIGHT_CHECK_URL__");
 }
 QRadioButton::indicator {
     background-color: #FFFFFF;
@@ -402,14 +423,15 @@ QComboBox QAbstractItemView {
     padding: 4px;
 }
 
-QCheckBox::indicator {
+QCheckBox::indicator, QListWidget::indicator {
     background-color: #161616;
     border: 1px solid #888888;
-    border-radius: 3px;
+    border-radius: 4px;
 }
-QCheckBox::indicator:checked {
+QCheckBox::indicator:checked, QListWidget::indicator:checked {
     background-color: #F2F2F2;
     border: 1px solid #F2F2F2;
+    image: url("__DARK_CHECK_URL__");
 }
 QRadioButton::indicator {
     background-color: #161616;
@@ -459,4 +481,6 @@ QScrollArea {
 
 
 def get_theme_qss(theme: str) -> str:
-    return DARK_THEME_QSS if theme == "dark" else LIGHT_THEME_QSS
+    if theme == "dark":
+        return DARK_THEME_QSS.replace("__DARK_CHECK_URL__", _DARK_CHECK_URL)
+    return LIGHT_THEME_QSS.replace("__LIGHT_CHECK_URL__", _LIGHT_CHECK_URL)
