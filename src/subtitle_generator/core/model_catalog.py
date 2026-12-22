@@ -19,6 +19,11 @@ class ModelSpec:
     supports_translate: bool = True
     compute_type_cuda: str = "float16"
     source_repo: str = ""
+    icon: str = "⚖"
+    display_name: str = ""
+    description: str = ""
+    purpose: str = ""
+    is_initial_default: bool = False
 
 
 MODEL_CATALOG: dict[str, ModelSpec] = {
@@ -33,6 +38,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_translate=True,
         compute_type_cuda="float16",
         source_repo="Systran/faster-whisper-tiny",
+        icon="⚡",
+        display_name="Whisper Tiny",
+        description="Ultra-lightweight (~75 MB) speech model for instant drafts on any CPU.",
+        purpose="Quick previews or older laptops with very limited RAM.",
     ),
     "base": ModelSpec(
         name="base",
@@ -45,6 +54,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_translate=True,
         compute_type_cuda="float16",
         source_repo="Systran/faster-whisper-base",
+        icon="🎯",
+        display_name="Whisper Base",
+        description="Fast (~145 MB) general speech model with low memory usage.",
+        purpose="Fast turnarounds on clear dialogue when speed matters most.",
     ),
     "small": ModelSpec(
         name="small",
@@ -57,6 +70,11 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_translate=True,
         compute_type_cuda="float16",
         source_repo="Systran/faster-whisper-small",
+        icon="⚖",
+        display_name="Whisper Small (Basic Initial Model)",
+        description="Balanced (~480 MB) default engine tuned for both CPU and NVIDIA GPU.",
+        purpose="Default everyday movie & video transcription — required base model.",
+        is_initial_default=True,
     ),
     "medium": ModelSpec(
         name="medium",
@@ -69,6 +87,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_translate=True,
         compute_type_cuda="float16",
         source_repo="Systran/faster-whisper-medium",
+        icon="🧠",
+        display_name="Whisper Medium",
+        description="Higher-accuracy (~1.5 GB) model with stronger punctuation and accents.",
+        purpose="Noisy movies, multi-speaker scenes, or higher-precision edits.",
     ),
     "large-v3-turbo": ModelSpec(
         name="large-v3-turbo",
@@ -81,6 +103,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_translate=False,
         compute_type_cuda="float16",
         source_repo="mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        icon="🚀",
+        display_name="Whisper Large-v3 Turbo",
+        description="Fast large-class (~1.6 GB) model for original-language transcription.",
+        purpose="High-accuracy transcription when keeping the video's spoken language.",
     ),
     "large-v3": ModelSpec(
         name="large-v3",
@@ -93,6 +119,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         supports_translate=True,
         compute_type_cuda="int8_float16",
         source_repo="Systran/faster-whisper-large-v3",
+        icon="💎",
+        display_name="Whisper Large-v3",
+        description="Maximum-accuracy (~3.1 GB) flagship model (NVIDIA GPU required).",
+        purpose="Studio-grade accuracy for complex dialogue and foreign-to-English.",
     ),
 }
 
