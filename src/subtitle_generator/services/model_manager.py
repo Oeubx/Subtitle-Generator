@@ -9,6 +9,7 @@ import time
 from typing import Callable
 
 from subtitle_generator.core.model_catalog import MODEL_CATALOG, ModelSpec, get_model_spec
+from subtitle_generator.core.progress import ModelDownloadUpdate
 from subtitle_generator.core.settings import get_app_data_dir
 from subtitle_generator.services.hardware import HardwareProfile, detect_hardware
 from subtitle_generator.services.model_validation import validate_model_for_device
@@ -63,10 +64,10 @@ class ModelManager:
         return matches
 
     def is_installed(self, model_name: str) -> bool:
-        """Return True when the model's CTranslate2 weights exist locally in cache_dir."""
+        """Return True when the model's complete CTranslate2 weights (model.bin) exist locally."""
         spec = get_model_spec(model_name)
         for folder in self._matching_dirs(spec):
-            if any(folder.rglob("model.bin")) or any(folder.iterdir()):
+            if any(folder.rglob("model.bin")):
                 return True
         return False
 
@@ -96,6 +97,7 @@ class ModelManager:
         system: SystemInfo | None = None,
         profile: HardwareProfile | None = None,
         progress_cb: Callable[[float, str], None] | None = None,
+        update_cb: Callable[[ModelDownloadUpdate], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> Path:
         """Validate device/disk requirements and download an optional Whisper model."""
@@ -130,17 +132,51 @@ class ModelManager:
         thread = threading.Thread(target=_target, daemon=True)
         thread.start()
 
+        start_msg = f"Connecting & starting download for {spec.name} (~{spec.download_mb} MB)..."
         if progress_cb:
-            progress_cb(0.01, f"Starting download for {spec.name} (~{spec.download_mb} MB)...")
+            progress_cb(0.01, start_msg)
+        if update_cb:
+            update_cb(
+                ModelDownloadUpdate(
+                    model_name=spec.name,
+                    downloaded_mb=0.0,
+                    total_mb=float(spec.download_mb),
+                    fraction=None,
+                    message=start_msg,
+                )
+            )
 
         while thread.is_alive():
             if cancel_check and cancel_check():
                 raise ModelDownloadCancelledError(f"Cancelled download of {spec.name}.")
             current_bytes = max(0, _folder_size_bytes(self.cache_dir) - before_bytes)
-            frac = min(0.97, current_bytes / float(expected_bytes))
-            if progress_cb:
-                dl_mb = current_bytes / (1024.0 * 1024.0)
-                progress_cb(frac, f"Downloading {spec.name}... ({dl_mb:.0f} / ~{spec.download_mb} MB)")
+            dl_mb = current_bytes / (1024.0 * 1024.0)
+            if current_bytes <= 0:
+                if update_cb:
+                    update_cb(
+                        ModelDownloadUpdate(
+                            model_name=spec.name,
+                            downloaded_mb=0.0,
+                            total_mb=float(spec.download_mb),
+                            fraction=None,
+                            message=start_msg,
+                        )
+                    )
+            else:
+                frac = min(0.99, max(0.01, current_bytes / float(expected_bytes)))
+                msg = f"Downloading {spec.name}... ({dl_mb:.1f} / ~{spec.download_mb} MB)"
+                if progress_cb:
+                    progress_cb(frac, msg)
+                if update_cb:
+                    update_cb(
+                        ModelDownloadUpdate(
+                            model_name=spec.name,
+                            downloaded_mb=dl_mb,
+                            total_mb=float(spec.download_mb),
+                            fraction=frac,
+                            message=msg,
+                        )
+                    )
             time.sleep(0.2)
 
         thread.join()
@@ -150,6 +186,17 @@ class ModelManager:
         if not isinstance(out_path, Path):
             raise RuntimeError(f"Download for {spec.name} did not return a valid path.")
 
+        done_msg = f"Installed {spec.name}."
         if progress_cb:
-            progress_cb(1.0, f"Installed {spec.name}.")
+            progress_cb(1.0, done_msg)
+        if update_cb:
+            update_cb(
+                ModelDownloadUpdate(
+                    model_name=spec.name,
+                    downloaded_mb=float(spec.download_mb),
+                    total_mb=float(spec.download_mb),
+                    fraction=1.0,
+                    message=done_msg,
+                )
+            )
         return out_path

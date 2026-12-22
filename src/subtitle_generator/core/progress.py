@@ -20,6 +20,17 @@ class ProgressUpdate:
 
 
 @dataclass(frozen=True)
+class ModelDownloadUpdate:
+    """Structured byte-level progress payload for offline model downloads."""
+
+    model_name: str
+    downloaded_mb: float
+    total_mb: float
+    fraction: float | None  # None = connecting/indeterminate pulse; 0.0..1.0 = streaming
+    message: str
+
+
+@dataclass(frozen=True)
 class EtaSnapshot:
     """Computed live timing metrics for UI display."""
 

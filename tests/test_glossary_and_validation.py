@@ -91,6 +91,12 @@ def test_model_manager_install_delete_and_blocked_download(tmp_path: Path) -> No
     mgr = ModelManager(cache_dir=tmp_path / "whisper", downloader_fn=fake_dl)
     assert mgr.is_installed("medium") is False
 
+    # Partial/interrupted download folder without model.bin is NOT marked installed
+    partial_dir = tmp_path / "whisper" / "models--Systran--faster-whisper-medium" / "blobs"
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    (partial_dir / "chunk.incomplete").write_bytes(b"partial")
+    assert mgr.is_installed("medium") is False
+
     # Blocked on low disk
     with pytest.raises(ValueError):
         mgr.download_model(

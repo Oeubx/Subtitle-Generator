@@ -259,9 +259,10 @@ class PackInstallWorker(QThread):
 
 
 class ModelDownloadWorker(QThread):
-    """Downloads an optional Enhanced Whisper speech model with progress and cancellation."""
+    """Downloads an offline Whisper speech model with structured ETA progress and cancellation."""
 
     progress = Signal(float, str)
+    progress_update = Signal(object)  # ModelDownloadUpdate
     finished_ok = Signal(str)
     failed = Signal(str)
     cancelled = Signal()
@@ -271,11 +272,12 @@ class ModelDownloadWorker(QThread):
         *,
         model_name: str,
         model_manager: ModelManager | None = None,
+        manager: ModelManager | None = None,
         parent: Any = None,
     ) -> None:
         super().__init__(parent)
         self.model_name = model_name
-        self.model_manager = model_manager or ModelManager()
+        self.model_manager = model_manager or manager or ModelManager()
         self._cancel_requested = False
 
     def request_cancel(self) -> None:
@@ -286,9 +288,10 @@ class ModelDownloadWorker(QThread):
             self.model_manager.download_model(
                 self.model_name,
                 progress_cb=lambda frac, msg: self.progress.emit(frac, msg),
+                update_cb=self.progress_update.emit,
                 cancel_check=lambda: self._cancel_requested,
             )
-            self.finished_ok.emit(f"Downloaded offline model: {self.model_name}")
+            self.finished_ok.emit(self.model_name)
         except ModelDownloadCancelledError:
             self.cancelled.emit()
         except Exception as exc:
