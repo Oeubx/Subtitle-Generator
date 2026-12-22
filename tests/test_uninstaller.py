@@ -89,17 +89,31 @@ def test_uninstaller_refuses_system_python_vlc_and_user_media(tmp_path: Path) ->
     assert srt_file.exists()
 
 
-def test_about_view_uninstall_card_and_dialog(tmp_path: Path) -> None:
+def test_about_view_uninstall_card_and_dialog(tmp_path: Path, monkeypatch) -> None:
     _ensure_qapp()
     view = AboutView()
-    assert hasattr(view, "storage_summary_lbl")
+    assert hasattr(view, "app_size_val")
+    assert hasattr(view, "models_size_val")
+    assert hasattr(view, "drive_btn")
+    assert hasattr(view, "repo_btn")
+    assert hasattr(view, "group_uninstall_btn")
     assert hasattr(view, "clear_cache_btn")
+    assert "&&" in view.clear_cache_btn.text()
     assert hasattr(view, "uninstall_btn")
+
+    # Attempting to uninstall basic initial model ('small') prompts full-app uninstall
+    prompted = []
+    monkeypatch.setattr(view, "_prompt_basic_model_uninstall", lambda has_optional_items: prompted.append(has_optional_items) or "cancel")
+    view._on_uninstall_single_model("small")
+    assert prompted == [False]
 
     app_dir = tmp_path / "SubtitleGenerator"
     (app_dir / "models").mkdir(parents=True)
     (app_dir / "models" / "dummy.bin").write_bytes(b"x" * 100)
+    (tmp_path / "src" / "subtitle_generator").mkdir(parents=True)
+    (tmp_path / "src" / "subtitle_generator" / "app.py").write_bytes(b"z" * 50)
     plan = inspect_uninstall_targets(app_data_dir=app_dir, project_root=tmp_path, is_frozen=False)
+    assert plan.app_runtime_bytes > 0
     dlg = UninstallConfirmDialog(plan)
     assert len(dlg.selected_targets()) >= 1
     dlg.close()
