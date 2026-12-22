@@ -350,9 +350,10 @@ class AddView(QWidget):
         mo_hdr.addWidget(self.reset_more_options_btn)
         mo_lay.addLayout(mo_hdr)
 
-        # Dialogue recall options for movies / HDTS / noisy audio
-        audio_opts_row = QHBoxLayout()
-        audio_opts_row.setSpacing(8)
+        # All 4 processing checkboxes on a single horizontal row
+        self.more_checks_row = QHBoxLayout()
+        self.more_checks_row.setSpacing(6)
+
         self.boost_dialogue_cb = QCheckBox("Boost quiet / movie dialogue")
         self.boost_dialogue_cb.setChecked(False)
         self.boost_dialogue_cb.toggled.connect(self._update_more_options_label)
@@ -361,25 +362,52 @@ class AddView(QWidget):
             "Applies gentle voice-band normalization so whispered or quiet movie dialogue "
             "is heard clearly even in action-heavy scenes."
         )
-        self.disable_vad_cb = QCheckBox("Capture all audio (disable silence filter for noisy/HDTS rips)")
+
+        self.disable_vad_cb = QCheckBox("Capture all audio")
         self.disable_vad_cb.setChecked(False)
         self.disable_vad_cb.toggled.connect(self._update_more_options_label)
         vad_info = self._make_info_btn(
-            "Capture all audio:\n"
+            "Capture all audio (disable silence filter for noisy/HDTS rips):\n"
             "Disables Whisper's silence filter (VAD). Useful for noisy/cam/HDTS rips "
             "where background noise would otherwise hide quiet speech."
         )
-        audio_opts_row.addWidget(self.boost_dialogue_cb)
-        audio_opts_row.addWidget(boost_info)
-        audio_opts_row.addSpacing(12)
-        audio_opts_row.addWidget(self.disable_vad_cb)
-        audio_opts_row.addWidget(vad_info)
-        audio_opts_row.addStretch(1)
-        mo_lay.addLayout(audio_opts_row)
 
-        # Glossary & Recovery options
-        gloss_row = QHBoxLayout()
-        gloss_row.addWidget(QLabel("Names / Glossary hints:"))
+        self.recover_gaps_cb = QCheckBox("Recover missed quiet gaps")
+        self.recover_gaps_cb.setChecked(False)
+        self.recover_gaps_cb.toggled.connect(self._update_more_options_label)
+        gaps_info = self._make_info_btn(
+            "Recover missed quiet gaps:\n"
+            "Scans uncovered audio gaps (>= 3s) for voice-band energy and runs a targeted "
+            "second pass to catch missed quiet dialogue."
+        )
+
+        self.refine_uncertain_cb = QCheckBox("Double-check uncertain lines")
+        self.refine_uncertain_cb.setChecked(False)
+        self.refine_uncertain_cb.setEnabled(False)
+        self.refine_uncertain_cb.toggled.connect(self._update_more_options_label)
+        refine_info = self._make_info_btn(
+            "Double-check uncertain lines (Enhanced model required):\n"
+            "Re-runs low-confidence cues using an installed Enhanced model "
+            "(medium / large-v3-turbo / large-v3) for cleaner phrasing."
+        )
+
+        self.more_checks_row.addWidget(self.boost_dialogue_cb)
+        self.more_checks_row.addWidget(boost_info)
+        self.more_checks_row.addSpacing(12)
+        self.more_checks_row.addWidget(self.disable_vad_cb)
+        self.more_checks_row.addWidget(vad_info)
+        self.more_checks_row.addSpacing(12)
+        self.more_checks_row.addWidget(self.recover_gaps_cb)
+        self.more_checks_row.addWidget(gaps_info)
+        self.more_checks_row.addSpacing(12)
+        self.more_checks_row.addWidget(self.refine_uncertain_cb)
+        self.more_checks_row.addWidget(refine_info)
+        self.more_checks_row.addStretch(1)
+        mo_lay.addLayout(self.more_checks_row)
+
+        # Names / Glossary hints placed directly below the checkboxes
+        self.gloss_row = QHBoxLayout()
+        self.gloss_row.addWidget(QLabel("Names / Glossary hints:"))
         self.glossary_edit = QLineEdit()
         self.glossary_edit.setPlaceholderText("Optional: e.g., Avengers, Thanos, Wakanda (auto-hints from filename)")
         self.glossary_edit.editingFinished.connect(self._on_glossary_edited)
@@ -389,36 +417,9 @@ class AddView(QWidget):
             "Biases speech recognition toward specific character names, places, or jargon "
             "(comma-separated) to prevent misheard proper nouns."
         )
-        gloss_row.addWidget(self.glossary_edit, 1)
-        gloss_row.addWidget(gloss_info)
-        mo_lay.addLayout(gloss_row)
-
-        recovery_row = QHBoxLayout()
-        recovery_row.setSpacing(8)
-        self.recover_gaps_cb = QCheckBox("Recover missed quiet gaps")
-        self.recover_gaps_cb.setChecked(False)
-        self.recover_gaps_cb.toggled.connect(self._update_more_options_label)
-        gaps_info = self._make_info_btn(
-            "Recover missed quiet gaps:\n"
-            "Scans uncovered audio gaps (>= 3s) for voice-band energy and runs a targeted "
-            "second pass to catch missed quiet dialogue."
-        )
-        self.refine_uncertain_cb = QCheckBox("Double-check uncertain lines (Enhanced model required)")
-        self.refine_uncertain_cb.setChecked(False)
-        self.refine_uncertain_cb.setEnabled(False)
-        self.refine_uncertain_cb.toggled.connect(self._update_more_options_label)
-        refine_info = self._make_info_btn(
-            "Double-check uncertain lines:\n"
-            "Re-runs low-confidence cues using an installed Enhanced model "
-            "(medium / large-v3-turbo / large-v3) for cleaner phrasing."
-        )
-        recovery_row.addWidget(self.recover_gaps_cb)
-        recovery_row.addWidget(gaps_info)
-        recovery_row.addSpacing(12)
-        recovery_row.addWidget(self.refine_uncertain_cb)
-        recovery_row.addWidget(refine_info)
-        recovery_row.addStretch(1)
-        mo_lay.addLayout(recovery_row)
+        self.gloss_row.addWidget(self.glossary_edit, 1)
+        self.gloss_row.addWidget(gloss_info)
+        mo_lay.addLayout(self.gloss_row)
 
         # Video Editing quick options (hidden in Movie mode for zero clutter)
         self.editor_options_box = QWidget()

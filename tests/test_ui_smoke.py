@@ -33,12 +33,19 @@ def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path, m
     assert win.settings.theme == "dark"
     assert store.load().theme == "dark"
 
-    # Home shows All count on header, Latest 3 & MORE / VIEW ALL, and read-only models linking to ABOUT
+    # Home shows All count on header, Latest 3 • MORE / VIEW ALL next to + Create New Subtitles,
+    # and read-only models inside bounded scrollable models_box linking to ABOUT
     assert win.home_nav_btn.text() == "HOME"
     assert win.home_view.count_pill.text() == "All: 4"
     assert "Latest 3" in win.home_view.more_btn.text()
     assert "MORE / VIEW ALL" in win.home_view.more_btn.text()
-    assert win.home_view.models_container.count() >= 6
+    assert win.home_view.recent_header_layout.indexOf(win.home_view.more_btn) >= 0
+    assert win.home_view.recent_header_layout.indexOf(win.home_view.new_btn) == (
+        win.home_view.recent_header_layout.indexOf(win.home_view.more_btn) + 1
+    )
+    assert hasattr(win.home_view, "models_box")
+    assert hasattr(win.home_view, "models_scroll")
+    assert win.home_view.models_container.count() >= 7
     assert win.home_view.auto_vlc_pill.isHidden() is False
 
     # Clicking Manage Installations in ABOUT switches to ABOUT
@@ -73,7 +80,27 @@ def test_navigation_theme_and_home_latest_3_to_view_all(qtbot, tmp_path: Path, m
 
     win.add_view.more_options_btn.click()
     assert win.add_view.more_options_box.isHidden() is False
+    # All 4 processing checkboxes sit on the single more_checks_row above gloss_row
+    for cb in (
+        win.add_view.boost_dialogue_cb,
+        win.add_view.disable_vad_cb,
+        win.add_view.recover_gaps_cb,
+        win.add_view.refine_uncertain_cb,
+    ):
+        assert win.add_view.more_checks_row.indexOf(cb) >= 0
+    assert win.add_view.gloss_row.indexOf(win.add_view.glossary_edit) >= 0
     assert win.add_view.editor_options_box.isHidden() is True
+
+    # Active model download on ABOUT engages MainWindow.has_active_jobs() and busy pill routing
+    monkeypatch.setattr(win.about_view, "is_busy", lambda: True)
+    assert win.has_active_jobs() is True
+    win.about_view.busy_status_changed.emit(True, "Downloading medium 25%")
+    assert win.busy_pill_btn.isHidden() is False
+    win.busy_pill_btn.click()
+    assert win.stack.currentWidget() is win.about_view
+    monkeypatch.setattr(win.about_view, "is_busy", lambda: False)
+    win.about_view.busy_status_changed.emit(False, "")
+    win.add_nav_btn.click()
     win.add_view.set_mode("editor")
     assert win.add_view.editor_options_box.isHidden() is False
     win.add_view.boost_dialogue_cb.setChecked(True)
