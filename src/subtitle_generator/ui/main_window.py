@@ -105,7 +105,7 @@ class MainWindow(QMainWindow):
         self.busy_pill_btn.setProperty("compact", True)
         self.busy_pill_btn.setVisible(False)
         self.busy_pill_btn.setToolTip("Background job running — click to view progress")
-        self.busy_pill_btn.clicked.connect(self.show_add)
+        self.busy_pill_btn.clicked.connect(self._on_busy_pill_clicked)
         nav_lay.addWidget(self.busy_pill_btn)
 
         self.folders_btn = QPushButton("Folders")
@@ -133,7 +133,7 @@ class MainWindow(QMainWindow):
         self.view_all_view = ViewAllView()
         self.add_view = AddView(self.font_manager, self.translator)
         self.edit_view = EditView(self.font_manager, self.translator)
-        self.about_view = AboutView()
+        self.about_view = AboutView(self.translator)
 
         self.stack.addWidget(self.home_view)      # 0
         self.stack.addWidget(self.view_all_view)  # 1
@@ -164,6 +164,9 @@ class MainWindow(QMainWindow):
         self.edit_view.document_saved.connect(self._on_document_saved)
         self.edit_view.replacement_rule_added.connect(self._on_replacement_rule_added)
         self.edit_view.open_in_vlc_requested.connect(self.open_in_vlc)
+
+        self.about_view.busy_status_changed.connect(self._on_about_busy_status_changed)
+        self.about_view.download_completed.connect(self._on_model_download_completed)
 
         # Native OS tray icon for bottom-right background toast notifications
         self._tray_icon: QSystemTrayIcon | None = None
@@ -289,13 +292,39 @@ class MainWindow(QMainWindow):
         self.settings_store.save(self.settings)
         self.show_edit()
 
+    def _on_busy_pill_clicked(self) -> None:
+        if self.about_view.is_busy() and not self.add_view.is_busy():
+            self.show_about()
+        else:
+            self.show_add()
+
     def _on_busy_status_changed(self, is_busy: bool, label: str) -> None:
-        self.busy_pill_btn.setVisible(is_busy)
         if is_busy:
+            self.busy_pill_btn.setVisible(True)
             self.busy_pill_btn.setText(f"● {label}")
+        elif not self.about_view.is_busy():
+            self.busy_pill_btn.setVisible(False)
+
+    def _on_about_busy_status_changed(self, is_busy: bool, label: str) -> None:
+        if is_busy:
+            self.busy_pill_btn.setVisible(True)
+            self.busy_pill_btn.setText(f"● {label}")
+        elif not self.add_view.is_busy():
+            self.busy_pill_btn.setVisible(False)
+
+    def _on_model_download_completed(self, model_name: str) -> None:
+        self.home_view.refresh(self.settings)
+        self.add_view.refresh(self.settings, force_reload_packs=True)
+        on_other_tab = self.stack.currentWidget() is not self.about_view
+        if self.isMinimized() or not self.isActiveWindow() or on_other_tab:
+            self._toast_popup.show_notification(
+                "Offline Model Installed",
+                f"Whisper '{model_name}' is now ready for 100% offline use.",
+                theme=self.settings.theme,
+            )
 
     def has_active_jobs(self) -> bool:
-        return self.add_view.is_busy() or self.edit_view.is_busy()
+        return self.add_view.is_busy() or self.edit_view.is_busy() or self.about_view.is_busy()
 
     def _restore_from_notification(self) -> None:
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
@@ -386,6 +415,7 @@ class MainWindow(QMainWindow):
                 return
             self.add_view.cancel_and_wait()
             self.edit_view.cancel_and_wait()
+            self.about_view.cancel_and_wait()
 
         if self._tray_icon is not None:
             self._tray_icon.hide()

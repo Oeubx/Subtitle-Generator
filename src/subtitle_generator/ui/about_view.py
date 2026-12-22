@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,6 +21,11 @@ from PySide6.QtWidgets import (
 
 from subtitle_generator.core import about_info
 from subtitle_generator.core.model_catalog import MODEL_CATALOG, ModelSpec, list_model_specs
+from subtitle_generator.core.progress import (
+    EtaEstimator,
+    ModelDownloadUpdate,
+    format_duration_short,
+)
 from subtitle_generator.services.hardware import detect_hardware
 from subtitle_generator.services.model_manager import ModelManager
 from subtitle_generator.services.model_validation import validate_model_for_device
@@ -39,6 +44,9 @@ from subtitle_generator.ui.workers import ModelDownloadWorker
 class AboutView(QWidget):
     """Centered 4-card About & Installation/Uninstallation hub."""
 
+    busy_status_changed = Signal(bool, str)
+    download_completed = Signal(str)
+
     def __init__(
         self,
         translator: OfflineTranslationService | None = None,
@@ -48,8 +56,17 @@ class AboutView(QWidget):
         self.translator = translator or OfflineTranslationService()
         self.model_manager = ModelManager()
         self._dl_worker: ModelDownloadWorker | None = None
+        self._dl_eta: EtaEstimator | None = None
+        self._dl_model_name: str = ""
+        self._dl_stage_msg: str = ""
+        self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+        self._spinner_idx: int = 0
+        self._dl_anim_timer = QTimer(self)
+        self._dl_anim_timer.setInterval(120)
+        self._dl_anim_timer.timeout.connect(self._tick_dl_animation)
         self._model_checks: dict[str, QCheckBox] = {}
         self._argos_checks: dict[tuple[str, str], QCheckBox] = {}
+        self._row_action_buttons: list[QPushButton] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(28, 22, 28, 22)
@@ -257,6 +274,11 @@ class AboutView(QWidget):
         self.dl_status_lbl.setVisible(False)
         u_lay.addWidget(self.dl_status_lbl)
 
+        self.dl_eta_lbl = QLabel("")
+        self.dl_eta_lbl.setProperty("role", "mono")
+        self.dl_eta_lbl.setVisible(False)
+        u_lay.addWidget(self.dl_eta_lbl)
+
         # Spaced bottom action bar
         u_btns = QHBoxLayout()
         u_btns.setSpacing(12)
@@ -303,6 +325,7 @@ class AboutView(QWidget):
                 w.deleteLater()
         self._model_checks.clear()
         self._argos_checks.clear()
+        self._row_action_buttons.clear()
 
         installed_models = self.model_manager.installed_models()
         profile = detect_hardware()
@@ -336,14 +359,19 @@ class AboutView(QWidget):
         lay.addWidget(icon_lbl)
 
         col = QVBoxLayout()
-        col.setSpacing(2)
+        col.setSpacing(3)
         top = QHBoxLayout()
+        top.setSpacing(10)
         name_lbl = QLabel(spec.display_name or spec.name)
         name_lbl.setProperty("role", "subtitle")
+        tier_pill = QLabel("Basic Default" if spec.tier == "basic" else "Enhanced")
+        tier_pill.setProperty("badge", "pill")
         size_pill = QLabel(f"~{spec.download_mb} MB")
         size_pill.setProperty("badge", "pill")
         top.addWidget(name_lbl)
-        top.addWidget(size_pill)
+        top.addSpacing(4)
+        top.addWidget(tier_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(size_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         top.addStretch(1)
 
         verdict = validate_model_for_device(spec, sys_info, profile, for_download=True)
@@ -364,7 +392,9 @@ class AboutView(QWidget):
             btn = QPushButton("Uninstall")
             btn.setProperty("accent", "danger")
             btn.setProperty("compact", True)
+            btn.setEnabled(not self.is_busy())
             btn.clicked.connect(lambda _=False, n=spec.name: self._on_uninstall_single_model(n))
+            self._row_action_buttons.append(btn)
         elif verdict.is_blocked:
             btn = QPushButton("Locked")
             btn.setProperty("compact", True)
@@ -374,7 +404,9 @@ class AboutView(QWidget):
             btn = QPushButton("Install")
             btn.setProperty("accent", "primary")
             btn.setProperty("compact", True)
+            btn.setEnabled(not self.is_busy())
             btn.clicked.connect(lambda _=False, n=spec.name: self._on_install_model(n))
+            self._row_action_buttons.append(btn)
         lay.addWidget(btn)
         return row
 
@@ -426,46 +458,159 @@ class AboutView(QWidget):
             1 for cb in self._argos_checks.values() if cb.isChecked()
         )
         self.group_uninstall_btn.setText(f"Uninstall Selected ({count})")
-        self.group_uninstall_btn.setEnabled(count > 0)
+        self.group_uninstall_btn.setEnabled(count > 0 and not self.is_busy())
+
+    def is_busy(self) -> bool:
+        return self._dl_worker is not None and self._dl_worker.isRunning()
+
+    def cancel_and_wait(self, timeout_ms: int = 3_000) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            self._dl_worker.request_cancel()
+            self._dl_worker.wait(timeout_ms)
+        self._stop_dl_ui()
+
+    def _set_controls_locked(self, locked: bool) -> None:
+        for btn in self._row_action_buttons:
+            btn.setEnabled(not locked)
+        for cb in self._model_checks.values():
+            if locked:
+                cb.setEnabled(False)
+        for cb in self._argos_checks.values():
+            cb.setEnabled(not locked)
+        self.clear_cache_btn.setEnabled(not locked)
+        self.uninstall_btn.setEnabled(not locked)
+        self._update_group_uninstall_button()
 
     def _on_install_model(self, model_name: str) -> None:
-        if self._dl_worker is not None and self._dl_worker.isRunning():
+        if self.is_busy():
             return
+        self._dl_model_name = model_name
+        self._dl_eta = EtaEstimator()
+        self._dl_stage_msg = f"Connecting & starting download for {model_name}..."
+        self._spinner_idx = 0
         self.dl_progress.setVisible(True)
-        self.dl_progress.setValue(0)
+        self.dl_progress.setRange(0, 0)
         self.dl_cancel_btn.setVisible(True)
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_cancel_btn.setText("Cancel Download")
         self.dl_status_lbl.setVisible(True)
-        self.dl_status_lbl.setText(f"Preparing download for {model_name}...")
+        self.dl_eta_lbl.setVisible(True)
+        self.dl_eta_lbl.setText("Elapsed: 0s  •  Waiting for data stream to estimate finish time...")
+        self._set_controls_locked(True)
+        self._dl_anim_timer.start()
+        self._tick_dl_animation()
+        self.busy_status_changed.emit(True, f"Downloading {model_name}...")
+
         self._dl_worker = ModelDownloadWorker(
             model_name=model_name,
-            manager=self.model_manager,
+            model_manager=self.model_manager,
             parent=self,
         )
-        self._dl_worker.progress.connect(self._on_dl_progress)
+        self._dl_worker.progress_update.connect(self.apply_download_update)
         self._dl_worker.finished_ok.connect(self._on_dl_finished)
         self._dl_worker.failed.connect(self._on_dl_failed)
+        self._dl_worker.cancelled.connect(self._on_dl_cancelled)
         self._dl_worker.start()
 
     def _cancel_model_download(self) -> None:
-        if self._dl_worker is not None and self._dl_worker.isRunning():
-            self._dl_worker.request_cancel()
-            self.dl_status_lbl.setText("Cancelling download...")
+        if not self.is_busy() or self._dl_worker is None:
+            return
+        model_label = self._dl_model_name or self._dl_worker.model_name
+        answer = QMessageBox.question(
+            self,
+            "Cancel Model Download?",
+            f"Are you sure you want to cancel downloading '{model_label}'?\n\n"
+            "Stopping now will abort the installation.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.dl_cancel_btn.setEnabled(False)
+        self.dl_cancel_btn.setText("Cancelling...")
+        self._dl_worker.request_cancel()
+        self._dl_stage_msg = "Cancelling download..."
+        self._tick_dl_animation()
 
-    def _on_dl_progress(self, frac: float, msg: str) -> None:
-        self.dl_progress.setValue(max(0, min(100, int(round(frac * 100)))))
-        self.dl_status_lbl.setText(msg)
+    def _tick_dl_animation(self) -> None:
+        glyph = self._spinner_frames[self._spinner_idx % len(self._spinner_frames)]
+        self._spinner_idx += 1
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total) if self._dl_eta else "0s"
+        self.dl_status_lbl.setText(f"{glyph}  {self._dl_stage_msg}  (Elapsed: {elapsed_str})")
+        if self.dl_progress.maximum() == 0:
+            self.dl_eta_lbl.setText(
+                f"Elapsed: {elapsed_str}  •  Waiting for data stream to estimate finish time..."
+            )
+
+    def apply_download_update(self, upd: ModelDownloadUpdate) -> None:
+        """Apply byte-level progress update to the moving progress bar and live download ETA."""
+        if self._dl_eta is None:
+            self._dl_eta = EtaEstimator()
+        self._dl_model_name = upd.model_name
+        self._dl_stage_msg = upd.message
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total)
+
+        self.dl_progress.setVisible(True)
+        self.dl_status_lbl.setVisible(True)
+        self.dl_eta_lbl.setVisible(True)
+
+        if upd.fraction is None:
+            self.dl_progress.setRange(0, 0)
+            self.dl_eta_lbl.setText(
+                f"Elapsed: {elapsed_str}  •  Waiting for data stream to estimate finish time..."
+            )
+            self.busy_status_changed.emit(True, f"Downloading {upd.model_name}...")
+        else:
+            if self.dl_progress.maximum() == 0:
+                self.dl_progress.setRange(0, 100)
+            pct = max(0, min(100, int(round(upd.fraction * 100))))
+            self.dl_progress.setValue(pct)
+
+            snap = self._dl_eta.update(upd.downloaded_mb, upd.total_mb)
+            parts = [f"Elapsed: {elapsed_str}"]
+            if snap.speed_x is not None and snap.speed_x > 0.01:
+                parts.append(f"{snap.speed_x:.1f} MB/s")
+            if snap.remaining_sec is not None:
+                parts.append(f"Est. remaining: ~{format_duration_short(snap.remaining_sec)}")
+            if snap.eta_clock:
+                parts.append(f"Est. finish: {snap.eta_clock}")
+            self.dl_eta_lbl.setText("  •  ".join(parts))
+            self.busy_status_changed.emit(True, f"Downloading {upd.model_name} {pct}%")
+
+        self._tick_dl_animation()
+
+    def _stop_dl_ui(self) -> None:
+        self._dl_anim_timer.stop()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_cancel_btn.setText("Cancel Download")
+        self.dl_cancel_btn.setVisible(False)
+        self.dl_eta_lbl.setVisible(False)
+        self._set_controls_locked(False)
+        self.busy_status_changed.emit(False, "")
 
     def _on_dl_finished(self, model_name: str) -> None:
-        self.dl_progress.setVisible(False)
-        self.dl_cancel_btn.setVisible(False)
-        self.dl_status_lbl.setText(f"Installed {model_name} ✓")
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total) if self._dl_eta else "0s"
+        self._stop_dl_ui()
+        self.dl_status_lbl.setVisible(True)
+        self.dl_status_lbl.setText(f"Installed {model_name} ✓  (Completed in {elapsed_str})")
         self.refresh_storage_summary()
+        self.download_completed.emit(model_name)
 
     def _on_dl_failed(self, err: str) -> None:
-        self.dl_progress.setVisible(False)
-        self.dl_cancel_btn.setVisible(False)
+        self._stop_dl_ui()
+        self.dl_status_lbl.setVisible(True)
         self.dl_status_lbl.setText(err)
+        self.refresh_storage_summary()
         QMessageBox.warning(self, "Model Download", err)
+
+    def _on_dl_cancelled(self) -> None:
+        self._stop_dl_ui()
+        self.dl_status_lbl.setVisible(True)
+        self.dl_status_lbl.setText("Model download cancelled.")
+        self.refresh_storage_summary()
 
     def _prompt_basic_model_uninstall(self, has_optional_items: bool) -> str:
         """Prompt user to uninstall the entire app when removing the basic initial model."""

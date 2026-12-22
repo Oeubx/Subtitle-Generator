@@ -1,4 +1,4 @@
-"""Tests for safe isolated uninstaller and AboutView cleanup UI."""
+"""Tests for safe isolated uninstaller and AboutView cleanup & download ETA/blocker UI."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
+from subtitle_generator.core.progress import EtaEstimator, ModelDownloadUpdate
 from subtitle_generator.services.uninstaller import (
     UninstallTarget,
     clear_models_and_cache,
@@ -103,9 +104,73 @@ def test_about_view_uninstall_card_and_dialog(tmp_path: Path, monkeypatch) -> No
 
     # Attempting to uninstall basic initial model ('small') prompts full-app uninstall
     prompted = []
-    monkeypatch.setattr(view, "_prompt_basic_model_uninstall", lambda has_optional_items: prompted.append(has_optional_items) or "cancel")
+    monkeypatch.setattr(
+        view,
+        "_prompt_basic_model_uninstall",
+        lambda has_optional_items: prompted.append(has_optional_items) or "cancel",
+    )
     view._on_uninstall_single_model("small")
     assert prompted == [False]
+
+    # Live download ETA estimation & cancel validation blocker
+    ticks = [100.0]
+    view._dl_eta = EtaEstimator(clock_fn=lambda: ticks[0])
+    view.apply_download_update(
+        ModelDownloadUpdate(
+            model_name="medium",
+            downloaded_mb=0.0,
+            total_mb=1_500.0,
+            fraction=None,
+            message="Connecting...",
+        )
+    )
+    assert view.dl_progress.maximum() == 0
+    assert "Waiting for data stream" in view.dl_eta_lbl.text()
+
+    ticks[0] = 110.0
+    view.apply_download_update(
+        ModelDownloadUpdate(
+            model_name="medium",
+            downloaded_mb=300.0,
+            total_mb=1_500.0,
+            fraction=0.2,
+            message="Downloading medium...",
+        )
+    )
+    assert view.dl_progress.maximum() == 100
+    assert view.dl_progress.value() == 20
+    assert "MB/s" in view.dl_eta_lbl.text()
+    assert "Est. remaining:" in view.dl_eta_lbl.text()
+    assert "Est. finish:" in view.dl_eta_lbl.text()
+
+    class _DummyDlWorker:
+        model_name = "medium"
+        _cancel_requested = False
+
+        def isRunning(self) -> bool:  # noqa: N802
+            return True
+
+        def request_cancel(self) -> None:
+            self._cancel_requested = True
+
+    dummy_worker = _DummyDlWorker()
+    view._dl_worker = dummy_worker  # type: ignore[assignment]
+    view.dl_cancel_btn.setVisible(True)
+    view.dl_cancel_btn.setEnabled(True)
+
+    # Answering No blocks accidental cancellation
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
+    view._cancel_model_download()
+    assert dummy_worker._cancel_requested is False
+    assert view.dl_cancel_btn.isEnabled() is True
+
+    # Answering Yes confirms cancellation cleanly
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    view._cancel_model_download()
+    assert dummy_worker._cancel_requested is True
+    assert view.dl_cancel_btn.text() == "Cancelling..."
+    assert view.dl_cancel_btn.isEnabled() is False
+    view._dl_worker = None
 
     app_dir = tmp_path / "SubtitleGenerator"
     (app_dir / "models").mkdir(parents=True)

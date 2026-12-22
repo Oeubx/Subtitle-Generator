@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -29,6 +30,11 @@ from PySide6.QtWidgets import (
 
 from subtitle_generator.core.glossary import ReplacementRule
 from subtitle_generator.core.model_catalog import list_model_specs
+from subtitle_generator.core.progress import (
+    EtaEstimator,
+    ModelDownloadUpdate,
+    format_duration_short,
+)
 from subtitle_generator.core.settings import AppSettings
 from subtitle_generator.services.hardware import detect_hardware
 from subtitle_generator.services.model_manager import ModelManager
@@ -144,7 +150,7 @@ class ShortcutsDialog(QDialog):
         layout.addLayout(form)
 
         close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
+        close_btn.clicked.connect(self._try_close_dialog)
         layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
 
 
@@ -257,6 +263,13 @@ class OfflinePackManagerDialog(QDialog):
         self.model_manager = ModelManager()
         self._worker: PackInstallWorker | None = None
         self._dl_worker: ModelDownloadWorker | None = None
+        self._dl_eta: EtaEstimator | None = None
+        self._dl_stage_msg: str = ""
+        self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+        self._spinner_idx: int = 0
+        self._dl_anim_timer = QTimer(self)
+        self._dl_anim_timer.setInterval(120)
+        self._dl_anim_timer.timeout.connect(self._tick_dl_animation)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -292,6 +305,11 @@ class OfflinePackManagerDialog(QDialog):
         dl_row.addWidget(self.dl_cancel_btn)
         layout.addLayout(dl_row)
 
+        self.dl_eta_lbl = QLabel("")
+        self.dl_eta_lbl.setProperty("role", "mono")
+        self.dl_eta_lbl.setVisible(False)
+        layout.addWidget(self.dl_eta_lbl)
+
         lbl_argos = QLabel("Installed Offline Translation Languages (Argos Translate)")
         lbl_argos.setProperty("role", "subtitle")
         layout.addWidget(lbl_argos)
@@ -313,7 +331,7 @@ class OfflinePackManagerDialog(QDialog):
         layout.addWidget(self.status_label)
 
         close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
+        close_btn.clicked.connect(self._try_close_dialog)
         layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
 
         self.refresh()
@@ -372,46 +390,138 @@ class OfflinePackManagerDialog(QDialog):
     def _download_model(self, model_name: str) -> None:
         if self._dl_worker is not None and self._dl_worker.isRunning():
             return
+        self._dl_eta = EtaEstimator()
+        self._dl_stage_msg = f"Connecting & starting download for {model_name}..."
+        self._spinner_idx = 0
         self.dl_progress.setVisible(True)
-        self.dl_progress.setValue(0)
+        self.dl_progress.setRange(0, 0)
         self.dl_cancel_btn.setVisible(True)
-        self.status_label.setText(f"Preparing download for {model_name}...")
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_cancel_btn.setText("Cancel Download")
+        self.dl_eta_lbl.setVisible(True)
+        self.dl_eta_lbl.setText("Elapsed: 0s  •  Waiting for data stream to estimate finish time...")
+        self._dl_anim_timer.start()
+        self._tick_dl_animation()
+
         self._dl_worker = ModelDownloadWorker(
             model_name=model_name,
             model_manager=self.model_manager,
             parent=self,
         )
-        self._dl_worker.progress.connect(self._on_dl_progress)
+        self._dl_worker.progress_update.connect(self.apply_download_update)
         self._dl_worker.finished_ok.connect(self._on_dl_ok)
         self._dl_worker.failed.connect(self._on_dl_fail)
         self._dl_worker.cancelled.connect(self._on_dl_cancelled)
         self._dl_worker.start()
 
     def _cancel_model_download(self) -> None:
-        if self._dl_worker is not None:
-            self._dl_worker.request_cancel()
-            self.status_label.setText("Cancelling download...")
+        if self._dl_worker is None or not self._dl_worker.isRunning():
+            return
+        answer = QMessageBox.question(
+            self,
+            "Cancel Model Download?",
+            f"Are you sure you want to cancel downloading '{self._dl_worker.model_name}'?\n\n"
+            "Stopping now will abort the installation.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.dl_cancel_btn.setEnabled(False)
+        self.dl_cancel_btn.setText("Cancelling...")
+        self._dl_worker.request_cancel()
+        self._dl_stage_msg = "Cancelling download..."
+        self._tick_dl_animation()
 
-    def _on_dl_progress(self, frac: float, msg: str) -> None:
-        self.dl_progress.setValue(max(0, min(100, int(frac * 100))))
-        self.status_label.setText(msg)
+    def _tick_dl_animation(self) -> None:
+        glyph = self._spinner_frames[self._spinner_idx % len(self._spinner_frames)]
+        self._spinner_idx += 1
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total) if self._dl_eta else "0s"
+        self.status_label.setText(f"{glyph}  {self._dl_stage_msg}  (Elapsed: {elapsed_str})")
 
-    def _on_dl_ok(self, msg: str) -> None:
+    def apply_download_update(self, upd: ModelDownloadUpdate) -> None:
+        if self._dl_eta is None:
+            self._dl_eta = EtaEstimator()
+        self._dl_stage_msg = upd.message
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total)
+        self.dl_eta_lbl.setVisible(True)
+        if upd.fraction is None:
+            self.dl_progress.setRange(0, 0)
+            self.dl_eta_lbl.setText(
+                f"Elapsed: {elapsed_str}  •  Waiting for data stream to estimate finish time..."
+            )
+        else:
+            if self.dl_progress.maximum() == 0:
+                self.dl_progress.setRange(0, 100)
+            pct = max(0, min(100, int(round(upd.fraction * 100))))
+            self.dl_progress.setValue(pct)
+            snap = self._dl_eta.update(upd.downloaded_mb, upd.total_mb)
+            parts = [f"Elapsed: {elapsed_str}"]
+            if snap.speed_x is not None and snap.speed_x > 0.01:
+                parts.append(f"{snap.speed_x:.1f} MB/s")
+            if snap.remaining_sec is not None:
+                parts.append(f"Est. remaining: ~{format_duration_short(snap.remaining_sec)}")
+            if snap.eta_clock:
+                parts.append(f"Est. finish: {snap.eta_clock}")
+            self.dl_eta_lbl.setText("  •  ".join(parts))
+        self._tick_dl_animation()
+
+    def _reset_dl_ui(self) -> None:
+        self._dl_anim_timer.stop()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
         self.dl_progress.setVisible(False)
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_cancel_btn.setText("Cancel Download")
         self.dl_cancel_btn.setVisible(False)
-        self.status_label.setText(msg)
+        self.dl_eta_lbl.setVisible(False)
+
+    def _on_dl_ok(self, model_name: str) -> None:
+        self._reset_dl_ui()
+        self.status_label.setText(f"Installed offline model: {model_name} ✓")
         self.refresh()
 
     def _on_dl_fail(self, err: str) -> None:
-        self.dl_progress.setVisible(False)
-        self.dl_cancel_btn.setVisible(False)
+        self._reset_dl_ui()
         self.status_label.setText("")
         QMessageBox.warning(self, "Download Failed", err)
 
     def _on_dl_cancelled(self) -> None:
-        self.dl_progress.setVisible(False)
-        self.dl_cancel_btn.setVisible(False)
+        self._reset_dl_ui()
         self.status_label.setText("Download cancelled.")
+        self.refresh()
+
+    def _confirm_abort_active_download(self) -> bool:
+        if self._dl_worker is None or not self._dl_worker.isRunning():
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Model Download In Progress",
+            f"'{self._dl_worker.model_name}' is currently downloading.\n\n"
+            "Cancel the download and close this window?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._dl_worker.request_cancel()
+        self._dl_worker.wait(3_000)
+        self._reset_dl_ui()
+        return True
+
+    def _try_close_dialog(self) -> None:
+        if self._confirm_abort_active_download():
+            self.accept()
+
+    def reject(self) -> None:  # noqa: D401
+        if self._confirm_abort_active_download():
+            super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if not self._confirm_abort_active_download():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _delete_model(self, model_name: str) -> None:
         if self.model_manager.delete_model(model_name):
