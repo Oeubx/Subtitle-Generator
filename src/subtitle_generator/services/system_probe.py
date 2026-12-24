@@ -132,11 +132,49 @@ def probe_nvidia_vram() -> tuple[str | None, int | None, int | None]:
         return None, None, None
 
 
+def probe_display_adapter_name() -> str | None:
+    """Return the primary display adapter name (e.g. Intel Iris Xe / AMD Radeon) without external deps."""
+    if sys.platform != "win32":
+        return None
+    try:
+        class _DISPLAY_DEVICEW(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("DeviceName", ctypes.c_wchar * 32),
+                ("DeviceString", ctypes.c_wchar * 128),
+                ("StateFlags", ctypes.c_ulong),
+                ("DeviceID", ctypes.c_wchar * 128),
+                ("DeviceKey", ctypes.c_wchar * 128),
+            ]
+
+        enum_fn = ctypes.windll.user32.EnumDisplayDevicesW
+        dev = _DISPLAY_DEVICEW()
+        dev.cb = ctypes.sizeof(_DISPLAY_DEVICEW)
+        idx = 0
+        fallback: str | None = None
+        while enum_fn(None, idx, ctypes.byref(dev), 0):
+            idx += 1
+            name = (dev.DeviceString or "").strip()
+            low = name.lower()
+            if not name or "microsoft basic" in low or "virtual" in low or "mirror" in low:
+                continue
+            # Prefer primary active display device (DISPLAY_DEVICE_PRIMARY_DEVICE = 0x4)
+            if dev.StateFlags & 0x4:
+                return name
+            if fallback is None:
+                fallback = name
+        return fallback
+    except Exception:
+        return None
+
+
 def probe_system(target_dir: Path | str | None = None) -> SystemInfo:
-    """Safely collect RAM, free disk, and NVIDIA GPU VRAM without raising."""
+    """Safely collect RAM, free disk, and GPU/graphics adapter details without raising."""
     total_ram, free_ram = probe_ram_mb()
     free_disk = probe_free_disk_mb(target_dir)
     gpu_name, vram_total, vram_free = probe_nvidia_vram()
+    if not gpu_name:
+        gpu_name = probe_display_adapter_name()
     return SystemInfo(
         total_ram_mb=total_ram,
         free_ram_mb=free_ram,

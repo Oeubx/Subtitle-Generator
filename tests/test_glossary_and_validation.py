@@ -114,3 +114,57 @@ def test_model_manager_install_delete_and_blocked_download(tmp_path: Path) -> No
     assert mgr.is_installed("medium") is True
     assert mgr.delete_model("medium") is True
     assert mgr.is_installed("medium") is False
+
+
+def test_recommend_initial_model_by_storage_and_graphics() -> None:
+    from subtitle_generator.services.model_validation import recommend_initial_model
+
+    cpu_prof = HardwareProfile("cpu", "int8", 4, 0, "small")
+    gpu_prof = HardwareProfile("cuda", "float16", 4, 1, "small")
+
+    # 1. Tight storage -> compact base/tiny
+    tight_rec = recommend_initial_model(
+        SystemInfo(total_ram_mb=8_192, free_ram_mb=4_096, free_disk_mb=950, gpu_name="Intel UHD"),
+        cpu_prof,
+    )
+    assert tight_rec.recommended_model == "base"
+    assert tight_rec.verdicts["medium"].is_blocked is True
+
+    # 2. Standard CPU / Integrated Graphics with ample disk -> small
+    cpu_rec = recommend_initial_model(
+        SystemInfo(total_ram_mb=16_384, free_ram_mb=8_192, free_disk_mb=80_000, gpu_name="Intel Iris Xe"),
+        cpu_prof,
+    )
+    assert cpu_rec.recommended_model == "small"
+    assert "Intel Iris Xe" in cpu_rec.graphics_summary
+    assert cpu_rec.verdicts["large-v3"].is_blocked is True
+
+    # 3. Entry CUDA GPU (< 4 GB free VRAM) -> small
+    entry_gpu_rec = recommend_initial_model(
+        SystemInfo(
+            total_ram_mb=16_384,
+            free_ram_mb=8_192,
+            free_disk_mb=50_000,
+            gpu_name="NVIDIA GTX 1650",
+            vram_total_mb=4_096,
+            vram_free_mb=2_800,
+        ),
+        gpu_prof,
+    )
+    assert entry_gpu_rec.recommended_model == "small"
+
+    # 4. Capable NVIDIA CUDA GPU (>= 4 GB free VRAM & >= 6 GB disk) -> medium (large-v3 unlocked optional)
+    rtx_rec = recommend_initial_model(
+        SystemInfo(
+            total_ram_mb=16_384,
+            free_ram_mb=9_000,
+            free_disk_mb=40_000,
+            gpu_name="NVIDIA RTX 3060",
+            vram_total_mb=6_144,
+            vram_free_mb=5_500,
+        ),
+        gpu_prof,
+    )
+    assert rtx_rec.recommended_model == "medium"
+    assert rtx_rec.quality_key == "best"
+    assert rtx_rec.verdicts["large-v3"].is_blocked is False

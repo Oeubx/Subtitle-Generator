@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from subtitle_generator.core.model_catalog import ModelSpec
-from subtitle_generator.services.hardware import HardwareProfile
+from subtitle_generator.core.model_catalog import ModelSpec, get_model_spec, list_model_specs
+from subtitle_generator.services.hardware import HardwareProfile, model_to_quality_preset
 from subtitle_generator.services.system_probe import SystemInfo
 
 
@@ -69,6 +69,23 @@ def validate_model_for_device(
 
     # Basic tier models (tiny, base, small) are accessible across standard PCs/laptops
     if spec.tier == "basic":
+        if (
+            spec.name == "small"
+            and profile.device != "cuda"
+            and system.free_ram_mb is not None
+            and system.free_ram_mb < 1_800
+        ):
+            return ModelValidation(
+                status="warn",
+                reasons=[
+                    f"Low free RAM detected ({system.free_ram_mb / 1024:.1f} GB); "
+                    "Whisper Base or Tiny will run more smoothly."
+                ],
+                fallback_model="base",
+                required_ram_mb=req_ram_mb,
+                required_vram_mb=req_vram_mb,
+                required_disk_mb=req_disk_mb,
+            )
         return ModelValidation(
             status="ok",
             reasons=[],
@@ -152,4 +169,143 @@ def validate_model_for_device(
         required_ram_mb=req_ram_mb,
         required_vram_mb=req_vram_mb,
         required_disk_mb=req_disk_mb,
+    )
+
+
+@dataclass(frozen=True)
+class InitialModelRecommendation:
+    """Device-tailored initial Whisper model recommendation based on storage, graphics, and RAM."""
+
+    recommended_model: str
+    quality_key: str
+    reason: str
+    graphics_summary: str
+    storage_summary: str
+    ram_summary: str
+    verdicts: dict[str, ModelValidation] = field(default_factory=dict)
+
+
+def _format_gb(mb: int | None) -> str:
+    if mb is None:
+        return "Unknown"
+    return f"{mb / 1024.0:.1f} GB"
+
+
+def recommend_initial_model(
+    system: SystemInfo,
+    profile: HardwareProfile,
+) -> InitialModelRecommendation:
+    """Select the safest, best-fitting initial Whisper model from host storage, graphics, and RAM."""
+    verdicts: dict[str, ModelValidation] = {
+        spec.name: validate_model_for_device(spec, system, profile, for_download=True)
+        for spec in list_model_specs()
+    }
+
+    # Build human-readable hardware summaries
+    if profile.device == "cuda":
+        gpu_label = system.gpu_name or "NVIDIA CUDA GPU"
+        if system.vram_total_mb is not None and system.vram_free_mb is not None:
+            vram_part = f"{_format_gb(system.vram_total_mb)} VRAM ({_format_gb(system.vram_free_mb)} free)"
+        elif system.vram_free_mb is not None:
+            vram_part = f"{_format_gb(system.vram_free_mb)} free VRAM"
+        else:
+            vram_part = "VRAM unverified"
+        graphics_summary = f"{gpu_label} ({vram_part} • CUDA {profile.compute_type} Ready)"
+    else:
+        adapter = system.gpu_name or "Integrated / Standard Graphics"
+        graphics_summary = f"{adapter} (CPU {profile.compute_type} mode, {profile.cpu_threads} threads)"
+
+    storage_summary = (
+        f"{_format_gb(system.free_disk_mb)} free"
+        if system.free_disk_mb is not None
+        else "Free disk space unverified"
+    )
+    if system.total_ram_mb is not None and system.free_ram_mb is not None:
+        ram_summary = f"{_format_gb(system.free_ram_mb)} free / {_format_gb(system.total_ram_mb)} total"
+    elif system.free_ram_mb is not None:
+        ram_summary = f"{_format_gb(system.free_ram_mb)} free"
+    else:
+        ram_summary = "RAM unverified"
+
+    free_disk = system.free_disk_mb
+    free_ram = system.free_ram_mb
+
+    # 1. Tight storage (< 1.5 GB free) or low free RAM on CPU (< 2.0 GB)
+    tight_disk = free_disk is not None and free_disk < 1_500
+    low_cpu_ram = profile.device != "cuda" and free_ram is not None and free_ram < 2_000
+    if tight_disk or low_cpu_ram:
+        if (
+            not verdicts["base"].is_blocked
+            and (free_disk is None or free_disk >= 800)
+            and (profile.device == "cuda" or free_ram is None or free_ram >= 1_400)
+        ):
+            rec = "base"
+            reason = (
+                "Compact (~145 MB) model recommended for tight free storage/RAM "
+                "so transcription stays fast and responsive."
+            )
+        else:
+            rec = "tiny"
+            if verdicts["tiny"].is_blocked:
+                reason = (
+                    "Very low free disk space detected — free at least ~600 MB before "
+                    "installing Whisper Tiny (~75 MB)."
+                )
+            else:
+                reason = (
+                    "Ultra-compact (~75 MB) model recommended for limited free storage/RAM."
+                )
+        return InitialModelRecommendation(
+            recommended_model=rec,
+            quality_key=model_to_quality_preset(rec),
+            reason=reason,
+            graphics_summary=graphics_summary,
+            storage_summary=storage_summary,
+            ram_summary=ram_summary,
+            verdicts=verdicts,
+        )
+
+    # 2. Capable NVIDIA CUDA GPU (>= 4 GB verified free VRAM, >= 6 GB free disk, >= 3.5 GB free RAM)
+    capable_gpu = (
+        profile.device == "cuda"
+        and system.vram_free_mb is not None
+        and system.vram_free_mb >= 4_096
+        and (free_disk is None or free_disk >= 6_144)
+        and (free_ram is None or free_ram >= 3_584)
+        and verdicts["medium"].status == "ok"
+    )
+    if capable_gpu:
+        return InitialModelRecommendation(
+            recommended_model="medium",
+            quality_key=model_to_quality_preset("medium"),
+            reason=(
+                "Dedicated NVIDIA CUDA GPU (4 GB+ free VRAM) and ample storage detected — "
+                "Whisper Medium (~1.5 GB) delivers sharper accuracy at fast GPU speeds."
+            ),
+            graphics_summary=graphics_summary,
+            storage_summary=storage_summary,
+            ram_summary=ram_summary,
+            verdicts=verdicts,
+        )
+
+    # 3. Standard CPU / Integrated Graphics, entry-level CUDA GPU, or moderate disk space
+    if profile.device == "cuda":
+        reason = (
+            "CUDA GPU detected with moderate VRAM or storage — Whisper Small (~480 MB) "
+            "runs fast on GPU with a compact footprint."
+        )
+    else:
+        reason = (
+            "CPU / Integrated Graphics detected — Whisper Small (~480 MB) offers the best "
+            "balance of accuracy, speed, and cool laptop operation."
+        )
+
+    return InitialModelRecommendation(
+        recommended_model="small",
+        quality_key=model_to_quality_preset("small"),
+        reason=reason,
+        graphics_summary=graphics_summary,
+        storage_summary=storage_summary,
+        ram_summary=ram_summary,
+        verdicts=verdicts,
     )

@@ -29,6 +29,8 @@ class HardwareProfile:
 
 QUALITY_PRESET_MODELS: dict[str, dict[str, str]] = {
     "cuda": {
+        "tiny": "tiny",
+        "base": "base",
         "fast": "base",
         "balanced": "small",
         "best": "medium",
@@ -36,6 +38,8 @@ QUALITY_PRESET_MODELS: dict[str, dict[str, str]] = {
         "max": "large-v3",
     },
     "cpu": {
+        "tiny": "tiny",
+        "base": "base",
         "fast": "tiny",
         "balanced": "small",
         "best": "medium",
@@ -43,6 +47,20 @@ QUALITY_PRESET_MODELS: dict[str, dict[str, str]] = {
         "max": "large-v3",
     },
 }
+
+_MODEL_TO_QUALITY: dict[str, str] = {
+    "tiny": "tiny",
+    "base": "base",
+    "small": "balanced",
+    "medium": "best",
+    "large-v3-turbo": "ultra",
+    "large-v3": "max",
+}
+
+
+def model_to_quality_preset(model_name: str) -> str:
+    """Map a Whisper model name to its corresponding Speed/Accuracy quality key."""
+    return _MODEL_TO_QUALITY.get((model_name or "small").strip().lower(), "balanced")
 
 CPU_USAGE_PRESETS: tuple[str, ...] = ("low", "medium", "high")
 

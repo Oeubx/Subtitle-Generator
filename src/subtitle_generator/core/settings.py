@@ -75,6 +75,8 @@ class AppSettings:
     saved_style_presets: dict[str, dict[str, Any]] = field(default_factory=dict)
     recent_subtitles: list[RecentSubtitleEntry] = field(default_factory=list)
     first_run_completed: bool = False
+    initial_model: str = ""
+    initial_model_setup_completed: bool = False
 
     def is_folders_configured(self) -> bool:
         """Return True when the user has configured at least one working folder or completed setup."""
@@ -139,6 +141,8 @@ class AppSettings:
             "saved_style_presets": dict(self.saved_style_presets),
             "recent_subtitles": [entry.to_dict() for entry in self.recent_subtitles],
             "first_run_completed": self.first_run_completed,
+            "initial_model": self.initial_model,
+            "initial_model_setup_completed": self.initial_model_setup_completed,
         }
 
     @classmethod
@@ -153,7 +157,7 @@ class AppSettings:
         if save_mode not in ("single", "multiple"):
             save_mode = "single"
         quality = str(data.get("default_quality", "balanced"))
-        if quality not in ("fast", "balanced", "best", "ultra", "max"):
+        if quality not in ("tiny", "base", "fast", "balanced", "best", "ultra", "max"):
             quality = "balanced"
         cpu_usage = str(data.get("default_cpu_usage", "medium")).strip().lower()
         if cpu_usage not in ("low", "medium", "high"):
@@ -186,6 +190,8 @@ class AppSettings:
             saved_style_presets=dict(data.get("saved_style_presets", {})),
             recent_subtitles=recents,
             first_run_completed=bool(data.get("first_run_completed", False)),
+            initial_model=str(data.get("initial_model", "")).strip().lower(),
+            initial_model_setup_completed=bool(data.get("initial_model_setup_completed", False)),
         )
 
 
