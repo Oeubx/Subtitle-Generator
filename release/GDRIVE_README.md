@@ -28,6 +28,13 @@ Thank you for downloading **Subtitle Generator**!
 
 ---
 
+## Testing Status & Known Limitations
+
+- **Movie Subtitle Parsing (`.srt`)**: Tested, though some transcription and timing inaccuracies still exist.
+- **Video Editing (`.ass`)**: Currently untested and may behave unexpectedly or produce inaccurate results.
+
+---
+
 ## Safe & Isolated Uninstall
 
 You can manage downloaded AI models, clear cache, or completely uninstall **Subtitle Generator** anytime from **ABOUT → Installation & Uninstallation**. Uninstalling only removes Subtitle Generator's own app data and downloaded models—your movies, generated `.srt`/`.ass` subtitles, VLC Media Player, and any pre-existing software on your PC are never touched.
