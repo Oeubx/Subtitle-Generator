@@ -1,0 +1,19 @@
+{
+  "base_branch_priority": ["development", "develop", "dev"],
+  "allowed_branch_prefixes": ["feature", "fix", "docs", "feat", "refactor", "chore"],
+  "default_branch_prefixes": {
+    "feature": "feature",
+    "fix": "fix",
+    "docs": "docs"
+  },
+  "sync_remote_before_branch": true,
+  "dirty_working_tree_policy": {
+    "selected": "ask",
+    "options": ["ask", "stash-and-pop", "abort"]
+  },
+  "verification": {
+    "mirror_github_actions_ci": true,
+    "max_autofix_cycles": 3
+  },
+  "last_updated": "DEFAULT"
+}

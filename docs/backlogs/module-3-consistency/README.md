@@ -1,6 +1,6 @@
 # Module 3: Subtitle Consistency Checker & Auto-Fix Engine
 
-> **Module Code:** `SUBGEN-M3`  
+> **Module Code:** `SG-M3`  
 > **Scope:** Full-file subtitle validation ("Re-read whole file") and one-click idempotent auto-fixing for timing, ordering, numbering, readability, and formatting consistency across both `.srt` and `.ass` documents.
 
 ---
@@ -29,6 +29,6 @@ Auto-fix preserves `SubtitleStyle` and per-cue overrides in Video Editing (`.ass
 
 | Commit Code | Feature | Primary Files |
 | :--- | :--- | :--- |
-| `SUBGEN-M3-F0` | Consistency Engine Maintenance | `./src/subtitle_generator/core/consistency.py` |
-| `SUBGEN-M3-F1` | Full-File Consistency Validator | `./src/subtitle_generator/core/consistency.py` |
-| `SUBGEN-M3-F2` | Idempotent Auto-Fixer | `./src/subtitle_generator/core/consistency.py` |
+| `SG-M3-F0` | Consistency Engine Maintenance | `./src/subtitle_generator/core/consistency.py` |
+| `SG-M3-F1` | Full-File Consistency Validator | `./src/subtitle_generator/core/consistency.py` |
+| `SG-M3-F2` | Idempotent Auto-Fixer | `./src/subtitle_generator/core/consistency.py` |

@@ -1,39 +1,66 @@
 ---
 name: git-commits
-description: Drafts or executes backlog-linked Subtitle-Generator commit messages using the canonical SUBGEN backlog reference.
+description: Draft, review, or execute backlog-linked Conventional Commits using the repository's assigned abbreviation ([<ABBR>-M#-F#]), enforcing explicit user confirmation, UTF-8 without BOM, and secret safety. Use when drafting commit messages, staging changes, or committing work.
 ---
 
-# Subtitle Generator Git Commit Skill
+# `git-commits`
 
-Use this skill when asked to draft, generate, review, or execute a commit for `Subtitle-Generator`.
+Draft, review, or execute backlog-linked Conventional Commits using the repository's configured abbreviation (`<ABBR>`).
 
-## Required References
+---
 
-1. Read `./AGENTS.md` in this repository.
-2. Read or search `./docs/backlogs/SUBGEN_Sprint_Backlogs_Commit_Reference.md`.
+## Phase 0: Stateful Pre-Flight Configuration
 
-The backlog reference is the source of truth for the backlog code. Use the `SUBGEN-` prefix for commits (e.g., `SUBGEN-M0-F0` or `SUBGEN-M5-F4`).
+Before inspecting diffs or drafting commits, resolve configuration in two tiers:
+1. **Workspace Override (Highest Priority):** `<project-root>/.agents/git-delivery.config.json`
+2. **Installed Skill Fallback:** `<git-delivery-root>/config/git-delivery.default.json`
 
-## Workflow
+### First-Run / Reset Check (`last_updated == "DEFAULT"`)
+If `last_updated` is `"DEFAULT"` (or the user explicitly asks to edit/reset config):
+1. Derive a suggested 3–4 character uppercase consonant-compressed abbreviation from the repository folder name (strip `_Backend`, `_Frontend`, `-api`, `-web`, `-service` before compressing; e.g., `TRACE_Backend` -> `TRC`).
+2. **PAUSE** and prompt the user to confirm:
+   - **Repository Abbreviation** (`<SUGGESTED_ABBR>` or custom 2–5 letter code)
+   - **Unified PR Prefix** (`None` by default)
+   - **Commit Subject Tense** (`imperative` default, or `past-tense`)
+   - **Branching Model** (`[1] gitflow-3tier` default, or `[2] simple-main`)
+3. Save confirmed preferences to `<project-root>/.agents/git-delivery.config.json` with `last_updated` stamped as `YYYY-MM-DD HH:mm:ss ±HH:mm`.
 
-1. Inspect changed files with `git status --short` and `git diff --stat`.
-2. Map the implemented changes to the corresponding sprint feature code.
-3. Draft one message using:
+### Subsequent Runs (`last_updated != "DEFAULT"`)
+Do not block. Print a compact 1-line status banner and proceed:
+> `git-delivery active | Abbr: <ABBR> | Tense: <tense> | Flow: <flow> | Last updated: <timestamp>`
 
+---
+
+## Commit Drafting & Execution Workflow
+
+1. **Read Project Context:**
+   - Read `AGENTS.md` (if present).
+   - Read or search `docs/backlogs/COMMIT_REFERENCE.md` (using `backlog_reference_path` from config, falling back to `docs/backlogs/*Commit_Reference.md` if needed).
+2. **Inspect Working Changes:**
+   - Run `git status --short` and `git diff --stat` (and `git diff --cached --stat` if changes are staged).
+3. **Map Changes to Backlog Code:**
+   - Match the actual diff behavior to the corresponding `<ABBR>-M#-F#` feature code.
+   - Use `<ABBR>-M0-F0` **only** for workspace governance, repo setup, or infra/skills maintenance — never default feature work to `F0`.
+   - If multiple backlog codes apply, put the primary `<ABBR>-M#-F#` in the subject line and list secondary codes in a body bullet.
+4. **Draft the Commit Message:**
    ```text
-   <type>(<scope>): <concise description in past-tense> [SUBGEN-M#-F#]
+   <type>(<scope>): <concise summary> [<ABBR>-M#-F#]
 
-   - <Past-tense change bullet>
-   - <Past-tense change bullet>
+   - <Change bullet 1 (use relative paths like ./src/... only)>
+   - <Change bullet 2>
    ```
+   - **Valid Types:** `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`, `style`, `revert`.
+   - **Subject Tense:** Match `commit_tense` from config (`imperative`: `add`, `fix`; or `past-tense`: `added`, `fixed`).
+   - **PR Repair Commits:** Use `fix(<scope>)` for lint, typecheck, or test-failure repairs on a PR branch; use `ci(<scope>)` only when CI workflow files change.
 
-   Valid types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`, `perf`, `style`, `revert`.
-4. Keep all file paths relative (`./src/...`, `./docs/...`). Do not use absolute paths.
-5. Provide a short, human-readable summary of the commit.
+---
 
-## Output And Commit Execution
+## Hard Safety Gates
 
-- You MUST NOT execute `git commit`, `git push`, or open a pull request automatically unless the user has explicitly requested it in the chat.
-- Always present the draft message/command and wait for confirmation.
-- **UTF-8 Without BOM**: Always write commit files strictly as UTF-8 without BOM to prevent BOM corruption.
-- Never commit private secrets, `.env.local`, local media files, downloaded AI model weights, or unrelated user changes.
+1. **Explicit User Confirmation Required:**
+   - **NEVER** execute `git commit` or `git push` automatically unless the user explicitly requested execution in chat.
+   - Always present the drafted commit message and list of files to be staged, then wait for confirmation.
+2. **UTF-8 Without BOM:**
+   - When writing a commit message to a temporary file for `git commit -F`, write strictly as UTF-8 without BOM (in PowerShell: `[System.IO.File]::WriteAllText($path, $msg, [System.Text.UTF8Encoding]::new($false))`).
+3. **Secret Shield:**
+   - Never stage `.env*`, tokens, credentials, private keys, or unrelated user changes.
