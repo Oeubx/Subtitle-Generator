@@ -612,25 +612,25 @@ class AboutView(QWidget):
         self.dl_status_lbl.setText("Model download cancelled.")
         self.refresh_storage_summary()
 
-    def _prompt_basic_model_uninstall(self, has_optional_items: bool) -> str:
-        """Prompt user to uninstall the entire app when removing the basic initial model."""
+    def _prompt_basic_model_uninstall(self, has_optional_items: bool, model_label: str = "this speech model") -> str:
+        """Prompt user to uninstall the entire app when removing the last installed speech model."""
         box = QMessageBox(self)
-        box.setWindowTitle("Basic Initial Model Required")
+        box.setWindowTitle("Speech Model Required")
         box.setIcon(QMessageBox.Icon.Warning)
         box.setText(
-            "Whisper Small is the basic initial model required by Subtitle Generator."
+            f"Removing {model_label} will leave Subtitle Generator with no installed speech model."
         )
         box.setInformativeText(
-            "If you remove it, the app will have no default speech model to transcribe audio. "
+            "Without at least one offline speech model, the app cannot transcribe audio. "
             "Would you like to uninstall the entire app instead?"
         )
         app_btn = box.addButton("Uninstall Entire App...", QMessageBox.ButtonRole.AcceptRole)
         opt_btn = (
-            box.addButton("Remove Optional Only", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Remove Extra Models Only", QMessageBox.ButtonRole.ActionRole)
             if has_optional_items
             else None
         )
-        box.addButton("Keep Basic Model", QMessageBox.ButtonRole.RejectRole)
+        box.addButton("Keep Model", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
         if clicked is app_btn:
@@ -640,9 +640,15 @@ class AboutView(QWidget):
         return "cancel"
 
     def _on_uninstall_single_model(self, model_name: str) -> None:
+        installed = self.model_manager.installed_models()
+        remaining_after = installed - {model_name}
         spec = MODEL_CATALOG.get(model_name)
-        if spec is not None and spec.is_initial_default:
-            choice = self._prompt_basic_model_uninstall(has_optional_items=False)
+        is_last_model = len(remaining_after) == 0 and (
+            model_name in installed or (spec is not None and spec.is_initial_default)
+        )
+        if is_last_model:
+            label = spec.display_name if spec and spec.display_name else model_name
+            choice = self._prompt_basic_model_uninstall(has_optional_items=False, model_label=label)
             if choice == "uninstall_app":
                 self._on_uninstall_clicked()
             return
@@ -675,19 +681,18 @@ class AboutView(QWidget):
         if not selected_models and not selected_argos:
             return
 
-        includes_basic = any(
-            MODEL_CATALOG.get(n) is not None and MODEL_CATALOG[n].is_initial_default
-            for n in selected_models
-        )
-        optional_models = [
-            n
-            for n in selected_models
-            if not (MODEL_CATALOG.get(n) is not None and MODEL_CATALOG[n].is_initial_default)
-        ]
+        installed = self.model_manager.installed_models()
+        remaining_after = installed - set(selected_models)
+        leaves_no_models = bool(selected_models) and len(remaining_after) == 0
 
-        if includes_basic:
+        if leaves_no_models:
+            keep_model = "small" if "small" in selected_models else selected_models[0]
+            optional_models = [n for n in selected_models if n != keep_model]
             has_opt = bool(optional_models or selected_argos)
-            choice = self._prompt_basic_model_uninstall(has_optional_items=has_opt)
+            choice = self._prompt_basic_model_uninstall(
+                has_optional_items=has_opt,
+                model_label="all installed speech models",
+            )
             if choice == "uninstall_app":
                 self._on_uninstall_clicked()
                 return

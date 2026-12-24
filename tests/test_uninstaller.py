@@ -102,15 +102,21 @@ def test_about_view_uninstall_card_and_dialog(tmp_path: Path, monkeypatch) -> No
     assert "&&" in view.clear_cache_btn.text()
     assert hasattr(view, "uninstall_btn")
 
-    # Attempting to uninstall basic initial model ('small') prompts full-app uninstall
+    # Attempting to uninstall the last installed speech model prompts full-app uninstall
     prompted = []
     monkeypatch.setattr(
         view,
         "_prompt_basic_model_uninstall",
-        lambda has_optional_items: prompted.append(has_optional_items) or "cancel",
+        lambda has_optional_items, model_label="": prompted.append((has_optional_items, model_label)) or "cancel",
     )
+    monkeypatch.setattr(view.model_manager, "installed_models", lambda: {"small"})
     view._on_uninstall_single_model("small")
-    assert prompted == [False]
+    assert len(prompted) == 1 and prompted[0][0] is False
+
+    # Dynamic last-model guard: if only 'medium' is installed, removing 'medium' also prompts full-app uninstall
+    monkeypatch.setattr(view.model_manager, "installed_models", lambda: {"medium"})
+    view._on_uninstall_single_model("medium")
+    assert len(prompted) == 2 and prompted[1][0] is False
 
     # Live download ETA estimation & cancel validation blocker
     ticks = [100.0]
@@ -183,3 +189,43 @@ def test_about_view_uninstall_card_and_dialog(tmp_path: Path, monkeypatch) -> No
     assert len(dlg.selected_targets()) >= 1
     dlg.close()
     view.close()
+
+
+def test_initial_model_setup_dialog_recommends_and_locks(tmp_path: Path, monkeypatch) -> None:
+    from subtitle_generator.services.hardware import HardwareProfile
+    from subtitle_generator.services.model_manager import ModelManager
+    from subtitle_generator.services.system_probe import SystemInfo
+    from subtitle_generator.ui.dialogs import InitialModelSetupDialog
+
+    _ensure_qapp()
+    mgr = ModelManager(cache_dir=tmp_path / "whisper")
+    cpu_prof = HardwareProfile("cpu", "int8", 4, 0, "small")
+    sys_info = SystemInfo(
+        total_ram_mb=16_384,
+        free_ram_mb=8_192,
+        free_disk_mb=50_000,
+        gpu_name="Intel Iris Xe",
+    )
+    dlg = InitialModelSetupDialog(
+        model_manager=mgr,
+        system_info=sys_info,
+        hardware_profile=cpu_prof,
+    )
+    assert dlg.selected_model() == "small"
+    assert dlg._radio_buttons["large-v3"].isEnabled() is False
+    assert "Intel Iris Xe" in dlg.graphics_lbl.text()
+
+    ticks = [10.0]
+    dlg._dl_eta = EtaEstimator(clock_fn=lambda: ticks[0])
+    dlg.apply_download_update(
+        ModelDownloadUpdate("small", 0.0, 480.0, None, "Connecting...")
+    )
+    assert dlg.dl_progress.maximum() == 0
+    ticks[0] = 20.0
+    dlg.apply_download_update(
+        ModelDownloadUpdate("small", 240.0, 480.0, 0.5, "Downloading small...")
+    )
+    assert dlg.dl_progress.maximum() == 100
+    assert dlg.dl_progress.value() == 50
+    assert "MB/s" in dlg.dl_eta_lbl.text()
+    dlg.close()
