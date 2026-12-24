@@ -27,12 +27,14 @@ from subtitle_generator.core.resources import (
     destroy_win32_icons,
 )
 from subtitle_generator.core.settings import SettingsStore
+from subtitle_generator.services.hardware import model_to_quality_preset
 from subtitle_generator.services.translator import OfflineTranslationService
 from subtitle_generator.services.vlc_helper import launch_in_vlc
 from subtitle_generator.ui.about_view import AboutView
 from subtitle_generator.ui.add_view import AddView
 from subtitle_generator.ui.dialogs import (
     FolderSetupDialog,
+    InitialModelSetupDialog,
     OfflinePackManagerDialog,
     ShortcutsDialog,
 )
@@ -195,8 +197,8 @@ class MainWindow(QMainWindow):
         self._refresh_all_views()
         self.show_home()
 
-        if prompt_first_run and not self.settings.is_folders_configured():
-            QTimer.singleShot(150, self.open_folder_setup)
+        if prompt_first_run:
+            QTimer.singleShot(150, self._run_first_launch_onboarding)
 
     # ------------------------------------------------------------------
     # Theme & Navigation
@@ -257,6 +259,31 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Actions & Dialogs
     # ------------------------------------------------------------------
+    def _run_first_launch_onboarding(self) -> None:
+        """Prompt for initial speech model on fresh installs, then folder setup if unconfigured."""
+        if not self.settings.initial_model_setup_completed:
+            installed = self.about_view.model_manager.installed_models()
+            if installed:
+                self.settings.initial_model_setup_completed = True
+                if not self.settings.initial_model:
+                    self.settings.initial_model = "small" if "small" in installed else sorted(installed)[0]
+                self.settings_store.save(self.settings)
+            else:
+                dlg = InitialModelSetupDialog(
+                    model_manager=self.about_view.model_manager,
+                    parent=self,
+                )
+                if dlg.exec() and dlg.installed_model:
+                    self.settings.initial_model = dlg.installed_model
+                    self.settings.default_quality = model_to_quality_preset(dlg.installed_model)
+                self.settings.initial_model_setup_completed = True
+                self.settings_store.save(self.settings)
+                self.about_view.refresh_storage_summary()
+                self._refresh_all_views()
+
+        if not self.settings.is_folders_configured():
+            self.open_folder_setup()
+
     def open_folder_setup(self) -> None:
         dlg = FolderSetupDialog(self.settings, self)
         if dlg.exec():

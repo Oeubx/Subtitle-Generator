@@ -7,12 +7,14 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -21,6 +23,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -36,10 +40,13 @@ from subtitle_generator.core.progress import (
     format_duration_short,
 )
 from subtitle_generator.core.settings import AppSettings
-from subtitle_generator.services.hardware import detect_hardware
+from subtitle_generator.services.hardware import HardwareProfile, detect_hardware
 from subtitle_generator.services.model_manager import ModelManager
-from subtitle_generator.services.model_validation import validate_model_for_device
-from subtitle_generator.services.system_probe import probe_system
+from subtitle_generator.services.model_validation import (
+    recommend_initial_model,
+    validate_model_for_device,
+)
+from subtitle_generator.services.system_probe import SystemInfo, probe_system
 from subtitle_generator.services.translator import OfflineTranslationService
 from subtitle_generator.ui.workers import ModelDownloadWorker, PackInstallWorker
 
@@ -655,4 +662,353 @@ class UninstallConfirmDialog(QDialog):
     def selected_targets(self) -> list:
         """Return only the targets checked by the user."""
         return [target for cb, target in self._checks if cb.isChecked()]
+
+
+class InitialModelSetupDialog(QDialog):
+    """First-run onboarding dialog asking which Whisper model to install first based on storage & graphics."""
+
+    def __init__(
+        self,
+        *,
+        model_manager: ModelManager | None = None,
+        system_info: SystemInfo | None = None,
+        hardware_profile: HardwareProfile | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Welcome — Choose Your Initial Speech Model")
+        self.setMinimumSize(680, 620)
+        self.model_manager = model_manager or ModelManager()
+        self.hardware_profile = hardware_profile or detect_hardware()
+        self.system_info = system_info or probe_system(self.model_manager.cache_dir)
+        self.recommendation = recommend_initial_model(self.system_info, self.hardware_profile)
+        self.installed_model: str = ""
+        self._dl_worker: ModelDownloadWorker | None = None
+        self._dl_eta: EtaEstimator | None = None
+        self._dl_stage_msg: str = ""
+        self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+        self._spinner_idx: int = 0
+        self._dl_anim_timer = QTimer(self)
+        self._dl_anim_timer.setInterval(120)
+        self._dl_anim_timer.timeout.connect(self._tick_dl_animation)
+        self._radio_buttons: dict[str, QRadioButton] = {}
+        self._radio_group = QButtonGroup(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        title = QLabel("Choose Your Initial Offline Speech Model")
+        title.setProperty("role", "title")
+        layout.addWidget(title)
+
+        intro = QLabel(
+            "Subtitle Generator runs 100% offline. Pick which speech recognition model to "
+            "install first—we checked your device storage and graphics to highlight the best fit."
+        )
+        intro.setWordWrap(True)
+        intro.setProperty("role", "muted")
+        layout.addWidget(intro)
+
+        # Detected Device Storage & Graphics Card
+        hw_card = QFrame()
+        hw_card.setProperty("subCard", True)
+        hw_lay = QVBoxLayout(hw_card)
+        hw_lay.setContentsMargins(14, 10, 14, 10)
+        hw_lay.setSpacing(4)
+
+        self.graphics_lbl = QLabel(f"Graphics: {self.recommendation.graphics_summary}")
+        self.graphics_lbl.setProperty("role", "mono")
+        self.graphics_lbl.setWordWrap(True)
+        self.storage_lbl = QLabel(f"Storage:  {self.recommendation.storage_summary}")
+        self.storage_lbl.setProperty("role", "mono")
+        self.ram_lbl = QLabel(f"Memory:   {self.recommendation.ram_summary}")
+        self.ram_lbl.setProperty("role", "mono")
+
+        rec_spec = next(
+            (s for s in list_model_specs() if s.name == self.recommendation.recommended_model),
+            None,
+        )
+        rec_name = rec_spec.display_name if rec_spec else self.recommendation.recommended_model
+        rec_mb = rec_spec.download_mb if rec_spec else 480
+        self.recommendation_lbl = QLabel(
+            f"★ Recommended for your device: {rec_name} (~{rec_mb} MB) — {self.recommendation.reason}"
+        )
+        self.recommendation_lbl.setWordWrap(True)
+
+        hw_lay.addWidget(self.graphics_lbl)
+        hw_lay.addWidget(self.storage_lbl)
+        hw_lay.addWidget(self.ram_lbl)
+        hw_lay.addSpacing(4)
+        hw_lay.addWidget(self.recommendation_lbl)
+        layout.addWidget(hw_card)
+
+        # Scrollable Model Picker Cards
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        list_lay = QVBoxLayout(inner)
+        list_lay.setContentsMargins(2, 2, 6, 2)
+        list_lay.setSpacing(8)
+
+        for spec in list_model_specs():
+            verdict = self.recommendation.verdicts[spec.name]
+            is_rec = spec.name == self.recommendation.recommended_model
+
+            card = QFrame()
+            card.setProperty("subCard", True)
+            c_lay = QHBoxLayout(card)
+            c_lay.setContentsMargins(12, 8, 12, 8)
+            c_lay.setSpacing(10)
+
+            rb = QRadioButton()
+            rb.setEnabled(not verdict.is_blocked)
+            if is_rec and not verdict.is_blocked:
+                rb.setChecked(True)
+            self._radio_group.addButton(rb)
+            self._radio_buttons[spec.name] = rb
+            c_lay.addWidget(rb)
+
+            icon_lbl = QLabel(spec.icon or "⚖")
+            icon_lbl.setFixedSize(28, 28)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon_lbl.setProperty("badge", "pill")
+            c_lay.addWidget(icon_lbl)
+
+            col = QVBoxLayout()
+            col.setSpacing(3)
+            top = QHBoxLayout()
+            top.setSpacing(10)
+            name_lbl = QLabel(spec.display_name or spec.name)
+            name_lbl.setProperty("role", "subtitle")
+            size_pill = QLabel(f"~{spec.download_mb} MB")
+            size_pill.setProperty("badge", "pill")
+            top.addWidget(name_lbl)
+            top.addSpacing(4)
+            top.addWidget(size_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+            if is_rec:
+                rec_pill = QLabel("★ Recommended")
+                rec_pill.setProperty("badge", "pill")
+                top.addWidget(rec_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+            if verdict.is_blocked:
+                lock_pill = QLabel("Locked on Device")
+                lock_pill.setProperty("badge", "pill")
+                top.addWidget(lock_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addStretch(1)
+
+            detail_txt = f"Locked: {verdict.summary}" if verdict.is_blocked else f"{spec.description} {spec.purpose}"
+            detail_lbl = QLabel(detail_txt)
+            detail_lbl.setWordWrap(True)
+            detail_lbl.setProperty("role", "muted")
+            col.addLayout(top)
+            col.addWidget(detail_lbl)
+            c_lay.addLayout(col, 1)
+            list_lay.addWidget(card)
+
+        list_lay.addStretch(1)
+        scroll.setWidget(inner)
+        layout.addWidget(scroll, 1)
+
+        # In-dialog Download Progress + Live ETA + Cancel Blocker
+        dl_row = QHBoxLayout()
+        self.dl_progress = QProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn = QPushButton("Cancel Download")
+        self.dl_cancel_btn.setProperty("accent", "danger")
+        self.dl_cancel_btn.setProperty("compact", True)
+        self.dl_cancel_btn.setVisible(False)
+        self.dl_cancel_btn.clicked.connect(self._cancel_download)
+        dl_row.addWidget(self.dl_progress, 1)
+        dl_row.addWidget(self.dl_cancel_btn)
+        layout.addLayout(dl_row)
+
+        self.dl_status_lbl = QLabel("")
+        self.dl_status_lbl.setProperty("role", "muted")
+        self.dl_status_lbl.setVisible(False)
+        layout.addWidget(self.dl_status_lbl)
+
+        self.dl_eta_lbl = QLabel("")
+        self.dl_eta_lbl.setProperty("role", "mono")
+        self.dl_eta_lbl.setVisible(False)
+        layout.addWidget(self.dl_eta_lbl)
+
+        # Footer buttons
+        footer = QHBoxLayout()
+        self.skip_btn = QPushButton("Skip for Now (Install Later in ABOUT)")
+        self.skip_btn.clicked.connect(self._on_skip_clicked)
+        self.install_btn = QPushButton("Install Selected Model")
+        self.install_btn.setProperty("accent", "primary")
+        self.install_btn.clicked.connect(self._start_install)
+        footer.addWidget(self.skip_btn)
+        footer.addStretch(1)
+        footer.addWidget(self.install_btn)
+        layout.addLayout(footer)
+
+    def selected_model(self) -> str:
+        for name, rb in self._radio_buttons.items():
+            if rb.isChecked():
+                return name
+        return self.recommendation.recommended_model
+
+    def _set_selection_locked(self, locked: bool) -> None:
+        self.install_btn.setEnabled(not locked)
+        self.skip_btn.setEnabled(not locked)
+        for name, rb in self._radio_buttons.items():
+            if locked:
+                rb.setEnabled(False)
+            else:
+                rb.setEnabled(not self.recommendation.verdicts[name].is_blocked)
+
+    def _start_install(self) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            return
+        chosen = self.selected_model()
+        if self.recommendation.verdicts[chosen].is_blocked:
+            QMessageBox.warning(
+                self,
+                "Model Locked on Device",
+                self.recommendation.verdicts[chosen].summary,
+            )
+            return
+
+        self._dl_eta = EtaEstimator()
+        self._dl_stage_msg = f"Connecting & starting download for {chosen}..."
+        self._spinner_idx = 0
+        self._set_selection_locked(True)
+        self.dl_progress.setVisible(True)
+        self.dl_progress.setRange(0, 0)
+        self.dl_cancel_btn.setVisible(True)
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_cancel_btn.setText("Cancel Download")
+        self.dl_status_lbl.setVisible(True)
+        self.dl_eta_lbl.setVisible(True)
+        self.dl_eta_lbl.setText("Elapsed: 0s  •  Waiting for data stream to estimate finish time...")
+        self._dl_anim_timer.start()
+        self._tick_dl_animation()
+
+        self._dl_worker = ModelDownloadWorker(
+            model_name=chosen,
+            model_manager=self.model_manager,
+            parent=self,
+        )
+        self._dl_worker.progress_update.connect(self.apply_download_update)
+        self._dl_worker.finished_ok.connect(self._on_dl_ok)
+        self._dl_worker.failed.connect(self._on_dl_failed)
+        self._dl_worker.cancelled.connect(self._on_dl_cancelled)
+        self._dl_worker.start()
+
+    def _cancel_download(self) -> None:
+        if self._dl_worker is None or not self._dl_worker.isRunning():
+            return
+        answer = QMessageBox.question(
+            self,
+            "Cancel Model Download?",
+            f"Are you sure you want to cancel downloading '{self._dl_worker.model_name}'?\n\n"
+            "Stopping now will abort the initial model installation.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.dl_cancel_btn.setEnabled(False)
+        self.dl_cancel_btn.setText("Cancelling...")
+        self._dl_worker.request_cancel()
+        self._dl_stage_msg = "Cancelling download..."
+        self._tick_dl_animation()
+
+    def _tick_dl_animation(self) -> None:
+        glyph = self._spinner_frames[self._spinner_idx % len(self._spinner_frames)]
+        self._spinner_idx += 1
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total) if self._dl_eta else "0s"
+        self.dl_status_lbl.setText(f"{glyph}  {self._dl_stage_msg}  (Elapsed: {elapsed_str})")
+
+    def apply_download_update(self, upd: ModelDownloadUpdate) -> None:
+        if self._dl_eta is None:
+            self._dl_eta = EtaEstimator()
+        self._dl_stage_msg = upd.message
+        elapsed_str = format_duration_short(self._dl_eta.elapsed_total)
+        self.dl_progress.setVisible(True)
+        self.dl_status_lbl.setVisible(True)
+        self.dl_eta_lbl.setVisible(True)
+
+        if upd.fraction is None:
+            self.dl_progress.setRange(0, 0)
+            self.dl_eta_lbl.setText(
+                f"Elapsed: {elapsed_str}  •  Waiting for data stream to estimate finish time..."
+            )
+        else:
+            if self.dl_progress.maximum() == 0:
+                self.dl_progress.setRange(0, 100)
+            pct = max(0, min(100, int(round(upd.fraction * 100))))
+            self.dl_progress.setValue(pct)
+            snap = self._dl_eta.update(upd.downloaded_mb, upd.total_mb)
+            parts = [f"Elapsed: {elapsed_str}"]
+            if snap.speed_x is not None and snap.speed_x > 0.01:
+                parts.append(f"{snap.speed_x:.1f} MB/s")
+            if snap.remaining_sec is not None:
+                parts.append(f"Est. remaining: ~{format_duration_short(snap.remaining_sec)}")
+            if snap.eta_clock:
+                parts.append(f"Est. finish: {snap.eta_clock}")
+            self.dl_eta_lbl.setText("  •  ".join(parts))
+        self._tick_dl_animation()
+
+    def _reset_dl_ui(self) -> None:
+        self._dl_anim_timer.stop()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_progress.setVisible(False)
+        self.dl_cancel_btn.setEnabled(True)
+        self.dl_cancel_btn.setText("Cancel Download")
+        self.dl_cancel_btn.setVisible(False)
+        self.dl_eta_lbl.setVisible(False)
+        self._set_selection_locked(False)
+
+    def _on_dl_ok(self, model_name: str) -> None:
+        self._reset_dl_ui()
+        self.installed_model = model_name
+        self.accept()
+
+    def _on_dl_failed(self, err: str) -> None:
+        self._reset_dl_ui()
+        self.dl_status_lbl.setVisible(True)
+        self.dl_status_lbl.setText(err)
+        QMessageBox.warning(self, "Model Download Failed", err)
+
+    def _on_dl_cancelled(self) -> None:
+        self._reset_dl_ui()
+        self.dl_status_lbl.setVisible(True)
+        self.dl_status_lbl.setText("Download cancelled. You can choose another model or skip for now.")
+
+    def _on_skip_clicked(self) -> None:
+        if self._confirm_abort_if_downloading():
+            self.reject()
+
+    def _confirm_abort_if_downloading(self) -> bool:
+        if self._dl_worker is None or not self._dl_worker.isRunning():
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Model Download In Progress",
+            f"'{self._dl_worker.model_name}' is currently downloading.\n\n"
+            "Cancel the download and close setup?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self._dl_worker.request_cancel()
+        self._dl_worker.wait(3_000)
+        self._reset_dl_ui()
+        return True
+
+    def reject(self) -> None:  # noqa: D401
+        if self._confirm_abort_if_downloading():
+            super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if not self._confirm_abort_if_downloading():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
