@@ -194,9 +194,13 @@ class AboutView(QWidget):
         socials_row = QHBoxLayout()
         socials_row.setSpacing(8)
         for social in about_info.CREATOR_SOCIALS:
-            btn = QPushButton(social.label)
-            btn.setToolTip(f"{social.handle} ({social.url})")
-            btn.clicked.connect(lambda _=False, u=social.url: QDesktopServices.openUrl(QUrl(u)))
+            is_link = social.url.startswith(("http://", "https://", "mailto:"))
+            btn = QPushButton(social.label if is_link else f"{social.label} ({social.url})")
+            btn.setToolTip(f"{social.handle} ({social.url})" if is_link else social.url)
+            if is_link:
+                btn.clicked.connect(lambda _=False, u=social.url: QDesktopServices.openUrl(QUrl(u)))
+            else:
+                btn.setEnabled(False)
             socials_row.addWidget(btn)
         socials_row.addStretch(1)
         c_lay.addLayout(socials_row)
